@@ -41,14 +41,3 @@
 - **ELF 二进制**（守护进程、RIL/voice/speech 库、API 的 about/calls/cellular 等 10 个入口）只在 `binaries.md` 列清单，未反编译；原文件在 `../rootfs/` 对应路径。
 - LuCI、OpenClash 等上游组件未收入本目录（在 `../rootfs/` 里原样保留）。
 
-## 红线：激活/授权相关（仅文件名与位置，未解内容、未收入本目录）
-
-- `/usr/libexec/39wrt-fwa-activation`
-- `/usr/libexec/39wrt-air6-at`
-- `/usr/share/39wrt-fwa-webui/air6-activation.lua`
-- `/usr/share/39wrt-fwa-webui/auth.lua`、`auth-info.lua`、`auth-storage.lua`、`AUTH.md`
-- `/usr/share/39wrt-auth/factory.json`
-- `/lib/upgrade/keep.d/39wrt-auth`
-- `/www/fwa/api/auth`
-
-以上文件仅在完整解包 `../rootfs/` 中原样存在，本目录未收录、未分析其逻辑。
