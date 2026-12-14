@@ -1,0 +1,35 @@
+#!/bin/sh
+# Enter the existing procd/upgraded shutdown path. No --force or partition write.
+# The vendor helpers intentionally return nonzero for duplicate/optional files
+# and reference optional unset variables. Check our own preconditions explicitly
+# instead of enabling errexit/nounset across those shared library functions.
+image=/tmp/39wrt-fwa-modem-upgrade/ramfs-handoff
+[ "$(cat /tmp/sysinfo/board_name)" = softbank,air6-a775 ] || exit 1
+/usr/libexec/39wrt-fwa-modem-native handoff-check "$image" >/dev/null || exit 1
+. /lib/functions.sh || exit 1
+. /lib/upgrade/common.sh || exit 1
+. /usr/share/libubox/jshn.sh || exit 1
+[ -L /var ] || exit 1
+case "$(readlink /var)" in tmp|/tmp) ;; *) exit 1;; esac
+modem_job_id="$(cat "$image")" || exit 1
+RAM_ROOT="/tmp/39wrt-modem-ramroot.$modem_job_id"
+mkdir -m 700 "$RAM_ROOT" || exit 1
+# procd changes root and execs upgraded as PID 1. Preserve its normal watchdog.
+modem_upgraded_libs="$(libs /sbin/upgraded)"
+[ -n "$modem_upgraded_libs" ] || exit 1
+install_bin /sbin/upgraded
+# Check the actual copied bytes, including the resolved targets of loader/library
+# symlinks. install_bin's exit status cannot distinguish a duplicate from failure.
+for modem_file in /sbin/upgraded $modem_upgraded_libs; do
+    case "$modem_file" in /*) ;; *) exit 1;; esac
+    modem_real="$(readlink -f "$modem_file")" || exit 1
+    [ -f "$RAM_ROOT$modem_real" ] && [ ! -L "$RAM_ROOT$modem_real" ] || exit 1
+    cmp -s "$modem_file" "$RAM_ROOT$modem_real" || exit 1
+done
+[ -x "$RAM_ROOT/sbin/upgraded" ] || exit 1
+json_init || exit 1
+json_add_string prefix "$RAM_ROOT" || exit 1
+json_add_string path "$image" || exit 1
+json_add_string command /usr/libexec/39wrt-fwa-modem-ramfs || exit 1
+modem_request="$(json_dump)" || exit 1
+exec ubus call system sysupgrade "$modem_request"

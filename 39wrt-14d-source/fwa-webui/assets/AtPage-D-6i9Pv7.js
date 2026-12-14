@@ -1,0 +1,1 @@
+import{_ as e}from"./WebTerminal.vue_vue_type_script_setup_true_lang-BE3PaHk9.js";import{d as a,A as t,f as o}from"./index-BEZMIwar.js";const m=a({__name:"AtPage",setup(n){return(r,_)=>(o(),t(e,{kind:"at"}))}});export{m as default};

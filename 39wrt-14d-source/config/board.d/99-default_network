@@ -1,0 +1,33 @@
+#!/bin/sh
+. /lib/functions/uci-defaults.sh
+board_config_update
+ucidef_set_interface_lan "lan1 lan2"
+# mipc_wan provisions APN and changes proto to ql_datacall on SIM detection.
+ucidef_set_interface_wan ccmni none
+. /lib/functions/39wrt-fwa-deviceinfo.sh
+lan_mac="$(fwa_deviceinfo_get MAC)" || lan_mac=''
+if [ -n "$lan_mac" ]; then
+    lan_mac="$(printf '%s' "$lan_mac" | sed 's/../&:/g;s/:$//')"
+    ucidef_set_network_device_mac eth0 "$lan_mac"
+    ucidef_set_network_device_mac br-lan "$lan_mac"
+fi
+json_select_object switch
+json_select_object switch0
+json_add_boolean enable 1
+json_add_boolean reset 1
+json_select_array ports
+for port in 1 2 5; do
+	json_add_object
+	json_add_int num "$port"
+	if [ "$port" = 5 ]; then
+		json_add_string device eth0
+		json_add_boolean need_tag 1
+	else
+		json_add_string role "lan$port"
+	fi
+	json_close_object
+done
+json_close_array
+json_select ..
+json_select ..
+board_config_flush

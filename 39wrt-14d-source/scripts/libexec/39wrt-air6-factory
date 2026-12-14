@@ -1,0 +1,70 @@
+#!/usr/bin/lua
+local n,fs,json=require('nixio'),require('nixio.fs'),require('luci.jsonc')
+local factory=dofile('/usr/share/39wrt-fwa-deviceinfo/air6-factory.lua')
+local sha256=dofile('/usr/share/39wrt-fwa-deviceinfo/sha256.lua')
+if not factory.air6() then os.exit(0) end
+local failure='factory_initialization_failed'
+local function directory(path)
+    local st=fs.lstat(path)
+    assert(not st or st.type=='dir' and st.uid==0)
+    if not st then assert(fs.mkdir(path,'700')) end
+    assert(fs.chmod(path,'700'))
+end
+local function save(path,text)
+    local st=fs.lstat(path);assert(not st or st.type=='reg' and st.uid==0)
+    local tmp=path..'.new-'..n.getpid();fs.unlink(tmp)
+    local f=assert(n.open(tmp,'w','600'));assert(f:writeall(text));assert(f:sync());f:close()
+    assert(fs.rename(tmp,path))
+    local dir=assert(n.open(path:match('^(.+)/'),'r'));assert(dir:sync());dir:close()
+end
+local function hash(path)
+    local text=fs.readfile(path) or ''
+    local value,count=nil,0
+    for line in text:gmatch('[^\n]+') do
+        local v=line:match('^root:([^:]*):')
+        if v~=nil then value=v;count=count+1 end
+    end
+    assert(count==1);return value
+end
+local function initialize()
+    directory(factory.runtime)
+    local lock=assert(n.open(factory.runtime..'/lock','w','600'));assert(lock:lock('tlock'))
+    local value,err=factory.read()
+    if not value then failure=err or 'factory_read_failed';error('factory_read_failed') end
+    if arg[1]=='check' then lock:close();return end
+    assert(not arg[1] or arg[1]=='init')
+    save(factory.runtime..'/DeviceInfo','Manufacturer=SoftBank\nModel=A775\nSN='..value.sn_customer..'\nMAC='..factory.mac(value.mac0)..'\n')
+    directory('/etc/39wrt-auth')
+    local current,rom=hash('/etc/shadow'),hash('/rom/etc/shadow')
+    local state=json.parse(fs.readfile('/etc/39wrt-auth/state.json') or '')
+    local marker=fs.lstat('/etc/39wrt-auth/air6-factory.json')
+    local action=factory.seed_action(current,rom,type(state)=='table' and state.completed==true,marker~=nil,n.crypt(value.web_pwd,current)==current)
+    if action=='seed' then
+        -- rcS S06 runs after configuration restore and before login services.
+        -- Locked ROM root never admits an empty-password login on read failure.
+        local random=assert(n.open('/dev/urandom','r'));local salt=random:read(8);random:close();assert(salt and #salt==8)
+        local hashed=n.crypt(value.web_pwd,'$6$'..n.bin.hexlify(salt)..'$');assert(hashed and hashed:match('^%$6%$'))
+        local shadow=assert(fs.readfile('/etc/shadow'))
+        assert(hash('/etc/shadow')==current)
+        local rows={}
+        for line in shadow:gmatch('[^\n]+') do
+            if line:match('^root:') then line=line:gsub('^root:[^:]*:',function() return 'root:'..hashed..':' end,1) end
+            rows[#rows+1]=line
+        end
+        save('/etc/shadow',table.concat(rows,'\n')..'\n')
+        assert(n.crypt(value.web_pwd,hash('/etc/shadow'))==hash('/etc/shadow'))
+        current=hash('/etc/shadow');action='record'
+    end
+    if action=='record' then
+        -- Match the auth receipt format; do not duplicate shadow's crypt hash.
+        save('/etc/39wrt-auth/air6-factory.json',json.stringify({version=1,credential=sha256(current),default_kind='label'}))
+    end
+    fs.unlink(factory.runtime..'/error');lock:close()
+end
+local ok=pcall(initialize)
+if not ok then
+    -- Do not put raw fields, passwords, or parser input into logs.
+    pcall(function() directory(factory.runtime);save(factory.runtime..'/error',failure..'\n') end)
+    n.syslog('err','Air6 factory initialization failed ('..failure..'); existing configuration preserved')
+    os.exit(1)
+end

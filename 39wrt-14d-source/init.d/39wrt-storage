@@ -1,0 +1,247 @@
+#!/bin/sh /etc/rc.common
+
+START=01
+
+# GPT sizes/offsets in 512-byte sectors, shared by mounting and reset checks.
+STORAGE_INFO_SECTORS=16384
+STORAGE_INFO_START=3037248
+STORAGE_DATA_SECTORS=3145728
+STORAGE_DATA_START=3053632
+STORAGE_RESET_MARKER=/39wrt_info/.data-reset-pending
+
+# S01 runs before logd. Keep diagnostics in both the kernel ring and /tmp.
+storage_log() {
+	printf '39wrt-storage: %s\n' "$*" >> /tmp/39wrt-storage.log
+	if [ -c /dev/kmsg ]; then
+		printf '<6>39wrt-storage: %s\n' "$*" > /dev/kmsg
+	else
+		printf '39wrt-storage: %s\n' "$*" >&2
+	fi
+	return 0
+}
+
+storage_error() {
+	storage_log "ERROR: $*"
+	return 1
+}
+
+# Validate the active slot before using the SDK's generated aliases.
+storage_boot_slot() {
+	local rootdev
+	storage_slot="$(awk '{ for (i=1; i<=NF; i++) if ($i ~ /^bootslot=/) print substr($i,10) }' /proc/cmdline)"
+	case "$storage_slot" in
+		a|b) ;;
+		*) storage_error "Invalid or missing bootslot; refusing to guess the active slot"; return 1 ;;
+	esac
+	rootdev="$(awk '{ for (i=1; i<=NF; i++) if ($i ~ /^root=/) print substr($i,6) }' /proc/cmdline)"
+	case "$rootdev" in
+		/dev/mmcblk0p*)
+			grep -qx "PARTNAME=rootfs_$storage_slot" "/sys/class/block/${rootdev##*/}/uevent" || {
+				storage_error "bootslot=$storage_slot disagrees with root=$rootdev"
+				return 1
+			}
+			;;
+	esac
+	return 0
+}
+
+# Use ptgen's official script, never a second hard-coded partition map.
+# Preflight every generated mapping, then verify the links after execution.
+storage_setup_links() {
+	local map output source dest actual entry status=0
+	[ -r /etc/setup_link.sh ] || { storage_error "Missing /etc/setup_link.sh (ptgen)"; return 1; }
+	map="$(mktemp /tmp/39wrt-storage-links.XXXXXX)" || return 1
+	output="$(mktemp /tmp/39wrt-storage-links.XXXXXX)" || { rm -f "$map"; return 1; }
+	awk -v slot="$storage_slot" '
+		$1 == "ln" && $2 == "-s" && $3 ~ /^\/dev\/mmcblk0p[0-9]+$/ && $4 ~ /^\/dev\/block\/[A-Za-z0-9_]+$/ {
+			print $3, $4, $3; devices[$4]=$3; count++
+		}
+		/^ab_list="/ { list=$0; sub(/^ab_list="/, "", list); sub(/"$/, "", list) }
+		END {
+			if (!count || !list) exit 1
+			if (!("/dev/block/nvram" in devices) || !("/dev/block/qraw" in devices) ||
+			    !("/dev/block/39wrt_info" in devices) || !("/dev/block/user_data" in devices)) exit 1
+			n=split(list, names, " ")
+			for (i=1; i<=n; i++) {
+				src="/dev/block/" names[i] "_" slot
+				if (!(src in devices)) exit 1
+				print src, "/dev/block/" names[i], devices[src]
+			}
+		}' /etc/setup_link.sh > "$map" || status=1
+	[ ! -e /dev/block ] || [ -d /dev/block ] || status=1
+	while read -r source dest actual; do
+		[ -b "$actual" ] || { storage_log "Missing block device $actual"; status=1; }
+		if [ "$source" = "$actual" ]; then
+			entry="/sys/class/block/${actual##*/}/uevent"
+			grep -qx "PARTNAME=${dest##*/}" "$entry" || {
+				storage_log "SDK mapping $dest -> $actual disagrees with live GPT"
+				status=1
+			}
+		fi
+		if [ -e "$dest" ] || [ -L "$dest" ]; then
+			if [ ! -L "$dest" ] || { [ "$(readlink "$dest")" != "$source" ] && [ "$(readlink -f "$dest")" != "$actual" ]; }; then
+				storage_log "Conflicting path $dest; left intact"
+				status=1
+			fi
+		fi
+	done < "$map"
+	if [ "$status" -eq 0 ]; then
+		# Existing correct links cause ln errors on repeated starts. Verify all
+		# results instead of treating these harmless errors as initialization failure.
+		sh /etc/setup_link.sh > "$output" 2>&1
+		while read -r source dest actual; do
+			[ -L "$dest" ] && [ "$(readlink -f "$dest")" = "$actual" ] || {
+				storage_log "SDK link verification failed: $dest -> $actual"
+				status=1
+			}
+		done < "$map"
+		if [ "$status" -ne 0 ]; then
+			while IFS= read -r entry; do storage_log "$entry"; done < "$output"
+		fi
+	fi
+	rm -f "$map" "$output"
+	[ "$status" -eq 0 ] || { storage_error "Partition link initialization failed; vendor mounts skipped"; return 1; }
+	storage_log "SDK partition links ready (slot $storage_slot)"
+}
+
+# Resolve GPT names from the running kernel, not setup_link.sh's compiled indices.
+# An older GPT still has user_data at p43, where the new table puts 39wrt_info.
+storage_device() {
+	local name="$1" sectors="$2" start="$3" entry dev found=""
+	for entry in /sys/class/block/mmcblk0p*/uevent; do
+		grep -qx "PARTNAME=$name" "$entry" 2>/dev/null || continue
+		dev="${entry%/uevent}"
+		[ "$(cat "$dev/size")" = "$sectors" ] &&
+			[ "$(cat "$dev/start")" = "$start" ] || return 1
+		[ -z "$found" ] || return 1
+		found="/dev/${dev##*/}"
+	done
+	[ -n "$found" ] && [ -b "$found" ] || return 1
+	printf '%s\n' "$found"
+}
+
+# A missing signature alone does not prove a partition is empty. Check every
+# byte for erased 00/ff data, using at most 2 MiB of temporary storage.
+# Never format as recovery after an ext4 mount failure.
+storage_erased_partition() {
+	local dev="$1" sectors="$2" probe filtered offset=0 count blocks result=1
+	[ "$((sectors % 8))" -eq 0 ] || return 1
+	blocks="$((sectors / 8))"
+	probe="$(mktemp /tmp/39wrt-storage.XXXXXX)" || return 1
+	filtered="$(mktemp /tmp/39wrt-storage.XXXXXX)" || { rm -f "$probe"; return 1; }
+	while [ "$offset" -lt "$blocks" ]; do
+		count="$((blocks - offset))"
+		[ "$count" -le 256 ] || count=256
+		dd if="$dev" of="$probe" bs=4096 skip="$offset" count="$count" 2>/dev/null || break
+		[ "$(wc -c < "$probe")" -eq "$((count * 4096))" ] || break
+		LC_ALL=C tr -d '\000\377' < "$probe" > "$filtered" || break
+		[ ! -s "$filtered" ] || break
+		offset="$((offset + count))"
+	done
+	[ "$offset" -eq "$blocks" ] && result=0
+	rm -f "$probe" "$filtered"
+	return "$result"
+}
+
+storage_mount() {
+	local name="$1" sectors="$2" start="$3" point="$4"
+	local check_fs="$5"
+	local dev fstype status mounted source rest
+	dev="$(storage_device "$name" "$sectors" "$start")" || {
+		storage_error "$name: GPT name/size/start mismatch or missing device; skipped"
+		return 1
+	}
+	mkdir -p "$point" || return 1
+	mounted="$(awk -v p="$point" '$2 == p { print $1 }' /proc/mounts)"
+	if [ -n "$mounted" ]; then
+		[ "$(readlink -f "$mounted")" = "$dev" ] && return 0
+		storage_error "$point: already occupied by $mounted"
+		return 1
+	fi
+	# Also refuse formatting or mounting a device already mounted elsewhere.
+	while read -r source rest; do
+		[ "$(readlink -f "$source")" = "$dev" ] || continue
+		storage_error "$name: device already mounted elsewhere"
+		return 1
+	done < /proc/mounts
+	fstype="$(/usr/sbin/blkid -p -D -s TYPE -o value "$dev" 2>/dev/null)"
+	status=$?
+	if [ "$status" -eq 2 ] && [ -z "$fstype" ] && storage_erased_partition "$dev" "$sectors"; then
+		storage_log "Initializing erased $name as ext4"
+		/usr/sbin/mkfs.ext4 -q -m 0 -L "$name" -O ^orphan_file "$dev" || { storage_error "$name: mkfs.ext4 failed"; return 1; }
+	elif [ "$status" -ne 0 ] || [ "$fstype" != "ext4" ]; then
+		storage_error "$name: probe status=$status type=${fstype:-none}; nonblank data or probe/read error; not formatting"
+		return 1
+	fi
+	if [ "$check_fs" = "check" ]; then
+		# Preen fixes only problems considered safe by e2fsck. Never mkfs on error.
+		/usr/sbin/e2fsck -p "$dev"
+		status=$?
+		case "$status" in
+			0|1) ;;
+			*) storage_error "$name: e2fsck returned $status; manual recovery required"; return 1 ;;
+		esac
+	fi
+	mount -t ext4 -o noatime,nosuid,nodev "$dev" "$point" || {
+		storage_error "$name: mount failed; existing contents left intact"
+		return 1
+	}
+	storage_log "Mounted $name on $point"
+	return 0
+}
+
+storage_vendor() {
+	local result=0 point
+	# Sector counts/starts match the expected vendor GPT layout.
+	storage_mount nvcfg 2048 42048 /mnt/vendor/nvcfg check || result=1
+	if storage_mount nvdata 131072 44096 /mnt/vendor/nvdata check; then
+		mkdir -p /mnt/vendor/nvdata/md_cmn || result=1
+	else
+		result=1
+	fi
+	storage_mount protect1 16384 175168 /mnt/vendor/protect_f check || result=1
+	storage_mount protect2 16384 191552 /mnt/vendor/protect_s check || result=1
+	case "$storage_slot" in
+		a)
+			storage_mount mcf1_a 16384 207936 /mnt/vendor/mdota check || result=1
+			storage_mount mcf2_a 16384 224320 /mnt/vendor/mdota2 check || result=1
+			;;
+		b)
+			storage_mount mcf1_b 16384 240704 /mnt/vendor/mdota check || result=1
+			storage_mount mcf2_b 16384 257088 /mnt/vendor/mdota2 check || result=1
+			;;
+		*) storage_error "Vendor mounts require a verified boot slot"; return 1 ;;
+	esac
+	mkdir -p /mnt/vendor/nvram || result=1
+	if [ ! -d /home/guest ]; then
+		mkdir -p /home/guest && chown guest:guest /home/guest
+	fi
+	# Match the vendor board setup, but do not copy into an unmounted directory.
+	if awk '$2 == "/mnt/vendor/nvcfg" { found=1 } END { exit !found }' /proc/mounts &&
+		[ ! -e /mnt/vendor/nvcfg/e2p ] && [ -f /etc/wireless/mediatek/e2p ]; then
+		cp /etc/wireless/mediatek/e2p /mnt/vendor/nvcfg/e2p || result=1
+	fi
+	if [ -x /sbin/restorecon ]; then
+		for point in nvcfg nvdata nvram protect_f protect_s mdota mdota2; do
+			/sbin/restorecon -r "/mnt/vendor/$point"
+		done
+	fi
+	return "$result"
+}
+
+STORAGE_RESET_BOARD=softbank,air6-a775
+. "${IPKG_INSTROOT}/lib/functions/39wrt-reset-storage.sh"
+
+start() {
+	local result=0
+	# S01 completes before nvram_daemon (S02) and the CCCI services (S04/S05).
+	storage_log "Starting storage initialization"
+	if storage_boot_slot && storage_setup_links; then
+		storage_vendor || result=1
+	else
+		result=1
+	fi
+	/usr/libexec/39wrt-storage-reset apply || result=1
+	storage_log "Storage initialization finished (status=$result)"
+	return "$result"
+}

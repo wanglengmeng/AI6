@@ -1,0 +1,3 @@
+#!/bin/sh
+# Override the EVB LED defaults. Air6 jack LEDs belong to the switch.
+exit 0

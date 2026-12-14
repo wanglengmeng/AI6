@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+START=06
+STOP=94
+USE_PROCD=1
+
+start_service() {
+	if [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = softbank,air6-a775 ]; then
+		/usr/libexec/39wrt-air6-factory init
+		return $?
+	fi
+	if [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = fiberhome,lg6151m ]; then
+		/usr/libexec/39wrt-lg6151m-factory init
+		return $?
+	fi
+	procd_open_instance
+	procd_set_param command /usr/libexec/39wrt-fwa-deviceinfo --watch
+	procd_set_param respawn 3600 30 5
+	procd_set_param stderr 1
+	procd_set_param term_timeout 5
+	procd_close_instance
+}

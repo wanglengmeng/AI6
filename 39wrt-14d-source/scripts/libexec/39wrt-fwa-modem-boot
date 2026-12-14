@@ -1,0 +1,40 @@
+#!/usr/bin/lua
+-- Air6-only post-boot transaction confirmation. Called in the background by
+-- zmtk_boot_done only while the native durable guard suppresses full-slot clone.
+local n,fs,json=require('nixio'),require('nixio.fs'),require('luci.jsonc')
+local health=dofile('/usr/share/39wrt-fwa-webui/modem-upgrade-health.lua')
+local native='/usr/libexec/39wrt-fwa-modem-native'
+local out='/var/run/39wrt-modem-boot-result.json'
+local function now() return tonumber((fs.readfile('/proc/uptime') or ''):match('^[%d.]+')) or 0 end
+local function run(action,id,version)
+    local pid=n.fork();if not pid then return end
+    if pid==0 then
+        local f=n.open(out,'w','600');if not f then os.exit(1) end;n.dup(f,n.stdout);f:close()
+        if version then n.exec(native,action,id,version) elseif id then n.exec(native,action,id) else n.exec(native,action) end
+        os.exit(127)
+    end
+    local deadline=now()+120
+    while true do
+        local p,why,rc=n.waitpid(pid,'nohang')
+        if p and p>0 then if why=='exited' and rc==0 then return json.parse(fs.readfile(out) or '') end;return end
+        if now()>deadline then n.kill(pid,9);n.waitpid(pid);return end
+        n.nanosleep(0,100000000)
+    end
+end
+local lock=n.open('/var/run/39wrt-modem-boot.lock','w','600')
+if not lock or not lock:lock('tlock') then os.exit(0) end
+for _=1,100 do
+    local h=run('status')
+    if h and not h.pending then os.exit(0) end
+    if h then
+        h=health.check(h)
+        if h.phase=='verified' then
+            local done=run('finalize',h.id,h.running_version)
+            if done and done.boot_finalized and not done.pending then os.exit(0) end
+        elseif h.phase=='interrupted' or h.phase=='rolled_back' then
+            local done=run('resolve',h.id);if done and not done.pending then os.exit(0) end
+        elseif h.phase=='recovery_required' or h.phase=='version_mismatch' then os.exit(1) end
+    end
+    n.nanosleep(3,0)
+end
+os.exit(1)

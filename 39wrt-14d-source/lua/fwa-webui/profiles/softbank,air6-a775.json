@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "board_id": "softbank,air6-a775",
+  "model": "SoftBank Air6 (A775)",
+  "capabilities": {
+    "auxiliary_button": {
+      "owner": "39wrt-fwa-webui",
+      "stage": "ready",
+      "runtime_enabled": true,
+      "event_name": "assistivetouch",
+      "gestures": [
+        {
+          "id": "long_press",
+          "label": "长按"
+        },
+        {
+          "id": "double_click",
+          "label": "双击"
+        },
+        {
+          "id": "triple_click",
+          "label": "三击"
+        }
+      ],
+      "actions": [
+        {
+          "id": "none",
+          "label": "不执行操作"
+        },
+        {
+          "id": "airplane.toggle",
+          "label": "开/关 飞行模式"
+        },
+        {
+          "id": "led.toggle",
+          "label": "开/关 LED 指示灯"
+        },
+        {
+          "id": "wifi.2g.toggle",
+          "label": "开/关 2.4 GHz 射频"
+        },
+        {
+          "id": "wifi.5g.toggle",
+          "label": "开/关 5 GHz 射频"
+        },
+        {
+          "id": "wifi.6g.toggle",
+          "label": "开/关 6 GHz 射频"
+        },
+        {
+          "id": "wifi.all.off",
+          "label": "关闭全部 Wi-Fi 射频"
+        },
+        {
+          "id": "wifi.unified.toggle",
+          "label": "开/关 多频合一"
+        }
+      ],
+      "default_bindings": {
+        "long_press": "none",
+        "double_click": "none",
+        "triple_click": "none"
+      },
+      "timing_ms": {
+        "long_press": 1000,
+        "multi_click_gap": 400,
+        "debounce": 35
+      },
+      "wifi_mode_blacklist": {
+        "unified": [
+          "wifi.2g.toggle",
+          "wifi.5g.toggle",
+          "wifi.6g.toggle"
+        ],
+        "mlo": [
+          "wifi.2g.toggle",
+          "wifi.5g.toggle",
+          "wifi.6g.toggle"
+        ]
+      }
+    },
+    "usb": {
+      "owner": "usb_init",
+      "roles": [
+        "rc",
+        "ep"
+      ],
+      "modes": [
+        "rndis",
+        "ecm",
+        "ncm"
+      ],
+      "defaults": {
+        "adb_enabled": true,
+        "tethering_enabled": true,
+        "mode": "rndis"
+      }
+    },
+    "activation": {
+      "owner": "39wrt-fwa-webui",
+      "protocol": "air6band",
+      "enabled": true
+    }
+  }
+}

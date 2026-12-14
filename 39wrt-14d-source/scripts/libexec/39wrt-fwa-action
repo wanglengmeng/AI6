@@ -1,0 +1,188 @@
+#!/usr/bin/lua
+-- SPDX-License-Identifier: MIT
+-- Fixed action adapters, invoked only by the serialized gesture worker.
+local n, fs, json, uci = require('nixio'), require('nixio.fs'), require('luci.jsonc'), require('uci')
+local directory = '/etc/39wrt-fwa-webui'
+local state_path = directory .. '/actions.json'
+local function fail(message) error(message, 0) end
+local function must(value, message) if not value then fail(message) end; return value end
+local function read(path) return (fs.readfile(path) or ''):match('^%s*(.-)%s*$') end
+local function sleep(ms) n.nanosleep(math.floor(ms / 1000), (ms % 1000) * 1000000) end
+local function now() return tonumber(read('/proc/uptime'):match('^[%d%.]+')) or 0 end
+local function run(...)
+    local args = {...}
+    local input, output = n.pipe()
+    must(input, 'pipe unavailable')
+    -- nixio.pipe returns two descriptors; keep both explicitly.
+    if not output then fail('pipe unavailable') end
+    local pid = n.fork()
+    if pid == 0 then
+        input:close(); n.dup(output, n.stdout); output:close()
+        local null = n.open('/dev/null', 'w'); if null then n.dup(null, n.stderr); null:close() end
+        n.exec(unpack(args)); os.exit(127)
+    end
+    output:close(); if not pid then input:close(); fail('fork unavailable') end
+    local chunks, count = {}, 0
+    while true do local value = input:read(8192); if not value or #value == 0 then break end
+        count = count + #value; if count <= 65536 then chunks[#chunks + 1] = value end
+    end
+    input:close(); local _, status, code = n.waitpid(pid)
+    return status == 'exited' and code == 0, table.concat(chunks)
+end
+local function save(state)
+    local data = json.stringify(state)
+    must(data, 'invalid action state')
+    local temporary = state_path .. '.' .. n.getpid()
+    local f = must(n.open(temporary, 'w', '600'), 'cannot create action state')
+    local ok = f:writeall(data .. '\n') and f:sync(); f:close()
+    if not ok then fs.unlink(temporary); fail('cannot sync action state') end
+    must(fs.rename(temporary, state_path), 'cannot replace action state')
+    local d = must(n.open(directory, 'r'), 'cannot open state directory'); local synced = d:sync(); d:close()
+    must(synced, 'cannot sync state directory')
+end
+local function load()
+    if not fs.stat(state_path) then return {schema_version=1, led_enabled=1} end
+    local data = json.parse(fs.readfile(state_path) or '')
+    must(type(data)=='table' and data.schema_version==1 and (data.led_enabled==0 or data.led_enabled==1), 'invalid action state')
+    return data
+end
+local function rpc(method, params)
+    local s = must(n.socket('unix','stream'), 'signal socket unavailable')
+    s:setsockopt('socket','rcvtimeo',5); s:setsockopt('socket','sndtimeo',5)
+    if not s:connect('/var/run/quectel-rg620-singal/rpc.sock') then s:close(); fail('signal service unavailable') end
+    local request=json.stringify({jsonrpc='2.0',id='auxiliary',method=method,params=params}) .. '\n'
+    if not s:writeall(request) then s:close(); fail('signal request failed') end
+    local buffer=''
+    while #buffer<65536 and not buffer:find('\n',1,true) do
+        local part=s:recv(8192); if not part or #part==0 then break end; buffer=buffer..part
+    end
+    s:close(); local response=json.parse(buffer:match('([^\n]*)') or '')
+    must(response and response.id=='auxiliary' and response.result and not response.error,'signal request rejected')
+    return response.result
+end
+local function airplane()
+    if read('/tmp/sysinfo/board_name')=='softbank,air6-a775' then
+        must(run('/usr/libexec/39wrt-fwa-onboarding','radio'),'device setup pending')
+    end
+    local data=rpc('cellular.controls.get',{}).data
+    local control=data and data.controls and data.controls.airplane
+    must(control and control.verified and not control.pending and (control.value==0 or control.value==1), 'airplane state unavailable')
+    local value=1-control.value
+    local request_id='aux-'..n.getpid()..'-'..math.floor(now()*1000)
+    rpc('cellular.controls.set',{key='airplane',value=value,expected_revision=control.revision,request_id=request_id})
+    local deadline=now()+40
+    repeat
+        sleep(200); data=rpc('cellular.controls.get',{}).data
+        local operation=data and data.operation
+        if operation and operation.request_id==request_id then
+            if operation.status=='failed' then fail('airplane operation failed') end
+            if operation.status=='applied' then
+                control=data.controls.airplane
+                must(control.value==value and control.verified and not control.pending,'airplane readback failed');return
+            end
+        end
+    until now()>=deadline
+    fail('airplane confirmation timed out')
+end
+local function fan_path()
+    for name in fs.dir('/sys/class/hwmon') do
+        local path='/sys/class/hwmon/'..name
+        if read(path..'/name')=='pwmfan' and fs.stat(path..'/pwm1_enable') then return path end
+    end
+    fail('fan unavailable')
+end
+local duties={low=115,medium=191,high=255}
+local function fan_mode(path)
+    if tonumber(read(path..'/pwm1_enable'))==2 then return 'auto' end
+    local pwm=tonumber(read(path..'/pwm1'))
+    for mode,duty in pairs(duties) do if pwm==duty then return mode end end
+    return 'auto' -- An externally set custom duty starts the sequence at low.
+end
+local function set_fan(path,mode)
+    if mode=='auto' then must(fs.writefile(path..'/pwm1_enable','2\n'),'fan auto failed')
+    else must(duties[mode],'unknown fan mode');must(fs.writefile(path..'/pwm1',duties[mode]..'\n'),'fan duty failed') end
+    must(fan_mode(path)==mode,'fan readback failed')
+end
+local function fan(state,restore)
+    local path=fan_path();local previous=fan_mode(path)
+    local next_mode=restore and state.fan_mode or ({auto='low',low='medium',medium='high',high='auto'})[previous]
+    must(next_mode=='auto' or duties[next_mode],'invalid saved fan mode')
+    set_fan(path,next_mode)
+    if not restore then
+        state.fan_mode=next_mode
+        local ok,err=pcall(save,state)
+        if not ok then set_fan(path,previous);fail(err) end
+    end
+end
+local function led_names()
+    if read('/tmp/sysinfo/board_name')=='softbank,air6-a775' then
+        return {'power_red','power_green','wifi_red','wifi_green','wifi_blue','sim_red','sim_green','lte_red','lte_green','lte_blue','status_green','lv1_red','lv1_blue','lv2_blue','lv3_blue'}, 'status_green'
+    end
+    if read('/tmp/sysinfo/board_name')=='fiberhome,lg6151m' then
+        return {'power','wifi','network','4g:red','4g:yellow','4g:green','5g:red','5g:yellow','5g:green'}, 'power'
+    end
+    return {'power','4g','5g','wifi','signal:red','signal:green','signal:blue'}, 'power'
+end
+local function led(state)
+    local names, indicator=led_names()
+    local air6=read('/tmp/sysinfo/board_name')=='softbank,air6-a775'
+    must(fs.stat('/var/run/led-status.lock') and not fs.stat('/tmp/system-led-upgrade') and not fs.stat('/tmp/system-led-reset'),'LED service unavailable')
+    local previous=state.led_enabled;state.led_enabled=1-previous;save(state)
+    -- The native subscriber fades this preference; never write LED sysfs here.
+    local deadline=now()+2.5
+    repeat
+        must(not fs.stat('/tmp/system-led-upgrade'),'system upgrading')
+        must(not fs.stat('/tmp/system-led-reset'),'system resetting')
+        local matched=true
+        local enabled=state.led_enabled~=0
+        local percent=air6 and 50 or 100
+        if fs.access('/usr/share/39wrt-fwa-webui/led-preferences.lua') then
+            local p=dofile('/usr/share/39wrt-fwa-webui/led-preferences.lua').read();enabled=p.effective;percent=p.brightness
+        end
+        if not enabled then
+            for _,name in ipairs(names) do
+                if tonumber(read('/sys/class/leds/'..name..'/brightness'))~=0 then matched=false end
+            end
+        else
+            local maximum=tonumber(read('/sys/class/leds/'..indicator..'/max_brightness'))
+            if air6 then maximum=math.min(maximum or 0,255) end
+            if maximum and maximum>1 then maximum=math.max(1,math.floor(maximum*percent/100+0.5)) end
+            matched=maximum and maximum>0 and tonumber(read('/sys/class/leds/'..indicator..'/brightness'))==maximum
+        end
+        if matched then return end
+        sleep(50)
+    until now()>=deadline
+    local current=load()
+    if current.led_enabled==state.led_enabled then current.led_enabled=previous;save(current) end
+    fail('LED readback failed')
+end
+local function wifi_action(action)
+    local ok=run('/usr/libexec/39wrt-fwa-wifi','--action',action)
+    must(ok,'wireless operation failed')
+end
+local action_lock
+local function main()
+    action_lock=must(n.open("/var/run/39wrt-action.lock","w","600"),"action state unavailable");must(action_lock:lock("tlock"),"action already in progress")
+    local board=read('/tmp/sysinfo/board_name')
+    must(board=='tozed,zlt-x300-max' or board=='softbank,air6-a775' or board=='fiberhome,lg6151m','unsupported board')
+    local has_fan=board=='tozed,zlt-x300-max' or board=='fiberhome,lg6151m'
+    must(not fs.stat('/tmp/system-led-upgrade'),'system upgrading')
+    must(not fs.stat('/tmp/system-led-reset'),'system resetting')
+    fs.mkdir(directory,'700')
+    local state=load();local action=arg[1]
+    if action=='restore' then
+        if has_fan and fs.stat(state_path) and state.fan_mode then fan(state,true) end
+    elseif action=='airplane.toggle' then airplane()
+    elseif action=='led.toggle' then led(state)
+    elseif action=='fan.cycle' then must(has_fan,'fan unavailable');fan(state,false)
+    elseif action=='wifi.unified.toggle' or action=='wifi.all.off' then wifi_action(action)
+    elseif action=='wifi.2g.toggle' or action=='wifi.5g.toggle' or action=='wifi.6g.toggle' then
+        must(board~='fiberhome,lg6151m' or action~='wifi.6g.toggle','band unavailable');wifi_action(action)
+    else fail('unknown action') end
+end
+if arg[1]=='--check' then
+    local allowed=run('/usr/libexec/39wrt-fwa-wifi','--action-allowed',arg[2])
+    os.exit(allowed and 0 or 1)
+end
+local ok,err=pcall(main)
+if not ok then n.syslog('err','39wrt-fwa auxiliary action failed: '..tostring(err));io.stderr:write(tostring(err)..'\n');os.exit(1) end

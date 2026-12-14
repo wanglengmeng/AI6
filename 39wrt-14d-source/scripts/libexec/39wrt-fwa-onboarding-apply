@@ -1,0 +1,58 @@
+#!/bin/sh
+# Factory setup service gates; only Air6 has a modem activation stage.
+board="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
+case "$board" in
+ softbank,air6-a775) model=air6 ;;
+ fiberhome,lg6151m) model=lg6151m ;;
+ *) exit 0 ;;
+esac
+umask 077
+runtime=/var/run/39wrt-$model
+mkdir -p "$runtime"
+while [ ! -e /tmp/system-led-upgrade ]; do
+    if /usr/libexec/39wrt-fwa-onboarding complete; then
+        if [ "$model" = air6 ] && [ -f /etc/39wrt-air6/sim1.pending ]; then
+            # Activation keeps RF held while pending. This native operation
+            # only maps SIM1 and verifies it; it never enables RF itself.
+            if /usr/bin/mipc_wan_cli --air6-sim1-default; then
+                rm -f /etc/39wrt-air6/sim1.pending && sync
+            fi
+        fi
+        applied="$(cat /etc/39wrt-auth/$model-applied 2>/dev/null)"
+        initialized=0
+        case "$applied" in 2|3) ;;
+        *)
+            ready=1
+            uci set uhttpd.main.enabled=1 && uci commit uhttpd || ready=0
+            for service in dropbear uhttpd usb.init; do
+                /etc/init.d/$service enable || ready=0
+            done
+            if [ "$ready" = 1 ]; then
+                printf '3\n' > /etc/39wrt-auth/$model-applied.new &&
+                    mv /etc/39wrt-auth/$model-applied.new /etc/39wrt-auth/$model-applied && applied=3
+                sync
+            fi
+        esac
+        case "$applied" in 2|3) initialized=1;; esac
+        for service in dropbear uhttpd usb.init; do
+            [ ! -f "$runtime/$service-ready" ] || continue
+            if /etc/init.d/$service enabled; then
+                case "$service" in uhttpd) action=reload;; usb.init) action=restart;; *) action=start;; esac
+                /etc/init.d/$service "$action" && touch "$runtime/$service-ready"
+            elif [ "$initialized" = 1 ]; then
+                touch "$runtime/$service-ready"
+            fi
+        done
+        if [ -f "$runtime/dropbear-ready" ] && [ -f "$runtime/uhttpd-ready" ] && [ -f "$runtime/usb.init-ready" ]; then
+            touch "$runtime/services-ready"
+        fi
+        if [ "$model" = air6 ] && [ ! -f "$runtime/radio-started" ] && /usr/libexec/39wrt-fwa-onboarding radio; then
+            if [ -x /etc/init.d/ql_sim_watch ]; then
+                /usr/libexec/ql-sim-watch --boot-radio && touch "$runtime/radio-started"
+            elif [ -x /etc/init.d/mipc_sim_watch ]; then
+                /usr/libexec/mipc-sim-watch --boot-radio && touch "$runtime/radio-started"
+            fi
+        fi
+    fi
+    sleep 2
+done

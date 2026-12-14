@@ -1,0 +1,1 @@
+import{_ as e}from"./WebTerminal.vue_vue_type_script_setup_true_lang-BE3PaHk9.js";import{d as a,A as n,f as o}from"./index-BEZMIwar.js";const m=a({__name:"TerminalPage",setup(r){return(s,t)=>(o(),n(e,{kind:"shell"}))}});export{m as default};

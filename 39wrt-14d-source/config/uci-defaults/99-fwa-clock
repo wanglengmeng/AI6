@@ -1,0 +1,16 @@
+#!/bin/sh
+# The old SDK shipped NTP disabled. Migrate that default once; subsequent user
+# choices are retained across package updates and configuration-preserving OTA.
+[ -f /etc/39wrt-clock/ntp-migrated ] && exit 0
+uci -q get system.ntp >/dev/null || uci set system.ntp=timeserver
+uci set system.ntp.enabled=1
+if ! uci -q get system.ntp.server >/dev/null; then
+    uci add_list system.ntp.server=0.openwrt.pool.ntp.org
+    uci add_list system.ntp.server=1.openwrt.pool.ntp.org
+fi
+uci commit system || exit 1
+mkdir -p /etc/39wrt-clock
+chmod 700 /etc/39wrt-clock
+umask 077
+touch /etc/39wrt-clock/ntp-migrated
+exit 0

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Fresh Air6 initialization only. rcS removes this script after success;
+# subsequent boots retain the administrator's SIM and flight-mode choices.
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = softbank,air6-a775 ] || exit 0
+umask 077
+mkdir -p /etc/39wrt-air6 /etc/quectel-rg620-singal || exit 1
+printf '1\n' > /etc/39wrt-air6/sim1.pending || exit 1
+
+# Seed intent before the telemetry service can adopt the temporary CFUN=0
+# used during onboarding. Actual RF remains held until all readiness checks.
+if [ ! -e /etc/quectel-rg620-singal/controls.json ]; then
+    printf '%s\n' '{"schema_version":1,"revision":1,"values":{"airplane":0,"band_lock":null}}' \
+        > /etc/quectel-rg620-singal/controls.json.new || exit 1
+    mv /etc/quectel-rg620-singal/controls.json.new /etc/quectel-rg620-singal/controls.json || exit 1
+fi
+
+uci -q batch <<'EOF' || exit 1
+set network.data=cellular
+set network.data.sim=1
+set network.data.allow_switching=0
+EOF
+uci -q delete network.data.current_data
+case "$(uci -q get network.wan.proto)" in
+    ql_datacall|mipc) uci set network.wan.sim=1 || exit 1 ;;
+esac
+uci commit network || exit 1
+exit 0

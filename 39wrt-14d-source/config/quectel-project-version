@@ -1,0 +1,9 @@
+Project Name: RG620T-SBK
+Project_Rev : 39Wrt
+Branch  Name: MCU_R23
+Custom  Name: STD_INONE
+Device  Type: STD
+ENDC    NAME: RG620TENDC
+MAX      SET: 16
+Package Time: 2026-12-12,21:24
+Commit  Hash: eec21bcc555792c8199076d915b50f2acf733ed7

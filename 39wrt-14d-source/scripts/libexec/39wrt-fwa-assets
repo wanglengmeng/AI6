@@ -1,0 +1,34 @@
+#!/bin/sh
+# Keep one previous asset generation for tabs open during a package upgrade.
+# Hashed assets are immutable; never overwrite files from the new package.
+set -eu
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+pending=/tmp/39wrt-fwa-assets.pending
+assets=/www/fwa/assets
+owned=/usr/lib/opkg/info/39wrt-fwa-webui.list
+retained=/usr/share/39wrt-fwa-webui/retained-assets.list
+[ -f "$pending/list" ] || exit 0
+[ -f "$owned" ] || exit 1
+valid_name() {
+	case "$1" in ''|.*|*[!a-zA-Z0-9._-]*) return 1 ;; esac
+}
+current_asset() { grep -Fxq "$assets/$1" "$owned"; }
+if [ -f "$retained" ]; then
+	while IFS= read -r name; do
+		valid_name "$name" || continue
+		if ! current_asset "$name" && [ ! -f "$pending/$name" ]; then rm -f "$assets/$name"; fi
+	done < "$retained"
+fi
+mkdir -p "$assets"
+: > "$pending/retained"
+while IFS= read -r name; do
+	valid_name "$name" || continue
+	current_asset "$name" && continue
+	[ -f "$pending/$name" ] && [ ! -L "$pending/$name" ] || continue
+	# An existing unowned file is not ours to replace.
+	[ -e "$assets/$name" ] || cp -p "$pending/$name" "$assets/$name"
+	cmp -s "$assets/$name" "$pending/$name" || continue
+	printf '%s\n' "$name" >> "$pending/retained"
+done < "$pending/list"
+mv "$pending/retained" "$retained"
+rm -rf "$pending"

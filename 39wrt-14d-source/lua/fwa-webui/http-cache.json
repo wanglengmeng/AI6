@@ -1,0 +1,8 @@
+{
+  "request": [
+    ["if", ["regex", "REQUEST_URI", "^/(index\\.html)?(\\?.*)?$"], [
+      ["no-cache"],
+      ["add-header", "Cache-Control", "no-store"]
+    ]]
+  ]
+}

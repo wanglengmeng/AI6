@@ -1,0 +1,15 @@
+#!/bin/sh
+# Internal hook, shared by fstools, sysupgrade and S01 storage initialization.
+. /etc/init.d/39wrt-storage
+case "$1" in check|request|apply) ;; *) exit 2 ;; esac
+mkdir /tmp/39wrt-data-reset.lock 2>/dev/null || {
+	storage_error "Another data reset operation is active; retry after reboot if interrupted"
+	exit 1
+}
+trap 'rmdir /tmp/39wrt-data-reset.lock' EXIT
+trap 'exit 1' HUP INT TERM
+case "$1" in
+	check) storage_reset_check ;;
+	request) storage_reset_request "$2" ;;
+	apply) storage_reset_apply ;;
+esac

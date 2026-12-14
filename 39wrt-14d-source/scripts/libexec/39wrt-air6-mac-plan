@@ -1,0 +1,20 @@
+#!/usr/bin/lua
+local fs=require('nixio.fs')
+local factory=dofile('/usr/share/39wrt-fwa-deviceinfo/air6-factory.lua')
+local sha=dofile('/usr/share/39wrt-fwa-deviceinfo/sha256.lua')
+if not factory.air6() then os.exit(2) end
+local identity=factory.identity();if not identity then os.exit(1) end
+local reserved={}
+-- Include factory Wi-Fi/STA pool and actual current radio addresses. No MAC
+-- is written to EEPROM/NVRAM or inferred from undocumented factory field roles.
+local data=factory.read();if not data then os.exit(1) end
+for key,value in pairs(data) do if key:match('^mac%d+$') then reserved[#reserved+1]=value end end
+for name in fs.dir('/sys/class/net') do
+    if name:match('^ra') or name:match('^apcli') then
+        local mac=(fs.readfile('/sys/class/net/'..name..'/address') or ''):match('^(%S+)')
+        if mac then reserved[#reserved+1]=mac end
+    end
+end
+local ok,plan=pcall(factory.mac_plan,identity,sha,reserved);if not ok then os.exit(1) end
+print('base '..identity.mac)
+for i,item in ipairs(plan) do print(item.name..' '..i..' '..item.address) end

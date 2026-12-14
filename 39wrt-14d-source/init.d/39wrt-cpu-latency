@@ -1,0 +1,5 @@
+#!/bin/sh /etc/rc.common
+START=09
+start() {
+	/usr/libexec/39wrt-cpu-latency
+}

@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "board_id": "fiberhome,lg6151m",
+  "model": "LG6151M",
+  "capabilities": {
+    "auxiliary_button": {
+      "owner": "39wrt-fwa-webui",
+      "stage": "ready",
+      "runtime_enabled": true,
+      "event_name": "assistivetouch",
+      "gestures": [
+        {
+          "id": "long_press",
+          "label": "长按"
+        },
+        {
+          "id": "double_click",
+          "label": "双击"
+        },
+        {
+          "id": "triple_click",
+          "label": "三击"
+        }
+      ],
+      "actions": [
+        {
+          "id": "none",
+          "label": "不执行操作"
+        },
+        {
+          "id": "airplane.toggle",
+          "label": "开/关 飞行模式"
+        },
+        {
+          "id": "led.toggle",
+          "label": "开/关 LED 指示灯"
+        },
+        {
+          "id": "wifi.2g.toggle",
+          "label": "开/关 2.4 GHz 射频"
+        },
+        {
+          "id": "wifi.5g.toggle",
+          "label": "开/关 5 GHz 射频"
+        },
+        {
+          "id": "wifi.all.off",
+          "label": "关闭全部 Wi-Fi 射频"
+        },
+        {
+          "id": "wifi.unified.toggle",
+          "label": "开/关 多频合一"
+        },
+        {
+          "id": "fan.cycle",
+          "label": "风扇：自动 → 一档 → 二档 → 三档"
+        }
+      ],
+      "default_bindings": {
+        "long_press": "none",
+        "double_click": "none",
+        "triple_click": "none"
+      },
+      "fan_cycle": [
+        {
+          "id": "auto",
+          "label": "自动",
+          "duty_percent": null
+        },
+        {
+          "id": "low",
+          "label": "一档",
+          "duty_percent": 45
+        },
+        {
+          "id": "medium",
+          "label": "二档",
+          "duty_percent": 75
+        },
+        {
+          "id": "high",
+          "label": "三档",
+          "duty_percent": 100
+        }
+      ],
+      "timing_ms": {
+        "long_press": 1000,
+        "multi_click_gap": 400,
+        "debounce": 35
+      },
+      "wifi_mode_blacklist": {
+        "unified": [
+          "wifi.2g.toggle",
+          "wifi.5g.toggle"
+        ],
+        "mlo": [
+          "wifi.2g.toggle",
+          "wifi.5g.toggle"
+        ]
+      }
+    },
+    "usb": {
+      "owner": "usb_init",
+      "modes": [
+        "rndis",
+        "ecm",
+        "ncm"
+      ],
+      "defaults": {
+        "adb_enabled": true,
+        "tethering_enabled": true,
+        "mode": "rndis"
+      }
+    }
+  }
+}

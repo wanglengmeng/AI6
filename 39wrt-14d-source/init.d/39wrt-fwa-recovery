@@ -1,0 +1,6 @@
+#!/bin/sh /etc/rc.common
+START=03
+start() {
+ [ -f /etc/39wrt-maintenance/pending.json ] || return 0
+ /usr/bin/lua -e "assert(dofile('/usr/share/39wrt-fwa-webui/config-backup.lua').recover())" || logger -t 39wrt-fwa 'Configuration recovery failed; recovery journal retained'
+}

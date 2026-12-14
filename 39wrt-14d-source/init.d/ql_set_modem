@@ -1,0 +1,31 @@
+#!/bin/sh /etc/rc.common
+START=99
+
+# Step 1: Execute the rawdata_test command and capture its output
+fullname_output=$(rawdata_test -g 7 | grep fullname)
+
+# Step 2: Save the matched string to arg1
+arg1=$(echo "$fullname_output" | awk '{print $NF}' | tr -d '[]')
+
+echo "Quectel project detected: $arg1" > /dev/kmsg
+
+# Step 3: Check the value of arg1 and perform respective actions
+case "$arg1" in
+    "RG620TNA"|"RG620TVFS")
+        # Execute mipc_wan_cli with AT+ERAT? command and capture the result
+        erat_query_result=$(mipc_wan_cli --at_cmd AT+ERAT?)
+
+        # Check if the result contains ",21,"
+        if [[ "$erat_query_result" == *",21,"* ]]; then
+            # If so, execute mipc_wan_cli with AT+ERAT=19 command
+            mipc_wan_cli --at_cmd AT+ERAT=19
+        fi
+        ;;
+    "RG620TEU")
+        # Execute mipc_wan_cli with AT+EINFO=32 command
+        mipc_wan_cli --at_cmd AT+EINFO=32
+        ;;
+    *)
+        echo "Unsupported device model: $arg1"
+        ;;
+esac

@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+
+start() {
+	[ -e /proc/device-tree/gsw@1/softbank,air6-lan-jacks ] ||
+		[ -e /proc/device-tree/gsw@0/softbank,air6-lan-jacks ] || return 0
+
+	# The driver checks its setup, repairs it only if lost, then applies
+	# the current VLAN table. Do not reset netifd's table or reload Wi-Fi.
+	if swconfig dev switch0 set apply; then
+		logger -t air6-switch 'Startup switch check complete'
+	else
+		logger -t air6-switch 'Startup switch check failed; see kernel log'
+		return 1
+	fi
+}

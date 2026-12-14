@@ -1,0 +1,46 @@
+#!/bin/sh
+# Model-independent reset hook. Resolve live GPT names, never partition numbers.
+STORAGE_RESET_BOARD="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
+STORAGE_RESET_MARKER=/39wrt_info/.data-reset-pending
+storage_log() { logger -t 39wrt-data-reset "$*"; }
+storage_error() { storage_log "ERROR: $*"; return 1; }
+storage_device() {
+ local name="$1" size="$2" start="$3" entry path found=""
+ for entry in /sys/class/block/*/uevent; do
+  grep -qx "PARTNAME=$name" "$entry" 2>/dev/null || continue
+  path="${entry%/uevent}"
+  [ -f "$path/partition" ] || continue
+  [ -z "$found" ] || return 1
+  [ -z "$size" ] || [ "$(cat "$path/size")" = "$size" ] || return 1
+  [ -z "$start" ] || [ "$(cat "$path/start")" = "$start" ] || return 1
+  found="/dev/${path##*/}"
+ done
+ [ -n "$found" ] && [ -b "$found" ] || return 1
+ printf '%s\n' "$found"
+}
+storage_mount() {
+ local dev point="$4"
+ dev="$(storage_device "$1" "$2" "$3")" || return 1
+ storage_reset_mounted "$dev" "$point" && return 0
+ storage_reset_unmounted "$dev" || return 1
+ [ ! -L "$point" ] || return 1
+ awk -v point="$point" '$5 == point {bad=1} END {exit bad ? 1 : 0}' /proc/self/mountinfo || return 1
+ mkdir -p "$point" && mount -t ext4 -o noatime,nosuid,nodev "$dev" "$point"
+}
+. /lib/functions/39wrt-reset-storage.sh
+info="$(storage_device 39wrt_info)" && data="$(storage_device user_data)" || {
+ storage_error "Both data partitions must be present and uniquely named"; exit 1;
+}
+STORAGE_INFO_START="$(cat "/sys/class/block/${info##*/}/start")"
+STORAGE_INFO_SECTORS="$(cat "/sys/class/block/${info##*/}/size")"
+STORAGE_DATA_START="$(cat "/sys/class/block/${data##*/}/start")"
+STORAGE_DATA_SECTORS="$(cat "/sys/class/block/${data##*/}/size")"
+mkdir /tmp/39wrt-data-reset.lock 2>/dev/null || exit 1
+trap 'rmdir /tmp/39wrt-data-reset.lock' EXIT
+trap 'exit 1' HUP INT TERM
+case "$1" in
+ check) storage_reset_check ;;
+ request) storage_reset_request "$2" ;;
+ apply-boot) STORAGE_RESET_EARLY_BOOT=1; storage_reset_apply ;;
+ *) exit 2 ;;
+esac

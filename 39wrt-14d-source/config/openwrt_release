@@ -1,0 +1,8 @@
+DISTRIB_ID='39Wrt'
+DISTRIB_RELEASE='2026'
+DISTRIB_REVISION='r24106-10cc5fcd00'
+DISTRIB_TARGET='gem6xxx/softbank'
+DISTRIB_ARCH='aarch64_cortex-a55_neon-vfpv4'
+DISTRIB_DESCRIPTION='39Wrt 2026 December'
+DISTRIB_TAINTS='no-all busybox'
+DISTRIB_CODE='December'

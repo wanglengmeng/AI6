@@ -1,0 +1,21 @@
+#!/bin/sh
+# SDK stage2 already stopped services, pivoted to RAM and detached the overlay.
+# Native independently requires exclusive unmounted/clean source filesystems.
+image=/tmp/39wrt-fwa-modem-upgrade/ramfs-handoff
+[ "$IMAGE" = "$image" ] || exit 1
+result=/tmp/39wrt-fwa-modem-upgrade/ramfs-result.json
+/usr/libexec/39wrt-fwa-modem-native ramfs-commit "$image" >"$result" 2>&1
+rc=$?
+sync
+if [ "$rc" -ne 0 ]; then
+    if ! /usr/libexec/39wrt-fwa-modem-native reboot-safe >/dev/null 2>&1; then
+        echo 'Baseband update requires recovery; boot control could not be confirmed.' >/dev/console
+        # upgraded remains PID 1 and continues feeding its existing watchdog.
+        # Returning here would make upgraded reboot an unconfirmed slot.
+        while :; do sleep 30; done
+    fi
+fi
+sync
+reboot -f
+sleep 5
+echo b >/proc/sysrq-trigger

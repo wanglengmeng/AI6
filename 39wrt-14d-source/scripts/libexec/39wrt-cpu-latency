@@ -1,0 +1,14 @@
+#!/bin/sh
+# All RG620T boards: retain shallow idle and DVFS; skip MCUSYS power-off.
+# Detect the state by its kernel name, not by a CPU count or state number.
+apply_latency_policy() {
+	local state name current
+	for state in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[0-9]*; do
+		[ -r "$state/name" ] && [ -w "$state/disable" ] || continue
+		IFS= read -r name < "$state/name"
+		case "$name" in mcusysoff|MCUSYSOFF) ;; *) continue ;; esac
+		IFS= read -r current < "$state/disable"
+		[ "$current" = 1 ] || printf '1\n' > "$state/disable"
+	done
+}
+apply_latency_policy

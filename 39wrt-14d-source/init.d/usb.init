@@ -1,0 +1,301 @@
+#!/bin/sh /etc/rc.common
+
+START=30
+STOP=99
+
+USE_PROCD=1
+NAME=usb.init
+
+cfg_serialnumber="0123456789ABCDEF"
+cfg_mipcboot="0"
+ql_vid="0x2c7c"
+ql_pid="0x7006"
+ql_meta_pid="0x7005"
+PRODUCT=`cat /etc/quectel-project-version | grep "Project Name" | awk '{print $3}'`
+
+config_usb() {
+    local cfg="$1"
+    case $cfg in
+        adb)
+            config_get cfg_serialnumber $cfg 'serial' '0123456789ABCDEF'
+            ;;
+        config)
+            config_get cfg_mipcboot $cfg 'mipcboot' '0'
+            echo "MIPCBOOT: $cfg_mipcboot"
+            ;;
+        vid)
+            config_get ql_vid  $cfg 'vid' '0x2c7c'
+            echo "VID: $ql_vid"
+            ;;
+        pid)
+            config_get ql_pid  $cfg 'pid' '0x7006'
+            echo "PID: $ql_pid"
+            ;;
+    esac
+}
+
+configure_deviceinfo_usb_serial() {
+    local serial
+    if [ -r /lib/functions/39wrt-fwa-deviceinfo.sh ]; then
+        . /lib/functions/39wrt-fwa-deviceinfo.sh
+        serial="$(fwa_deviceinfo_get SN)" || {
+            logger -t usb.init "Invalid ROM SN; retain system USB serial"
+            serial=""
+        }
+        if [ -n "$serial" ]; then
+            cfg_serialnumber="$serial"
+            return 0
+        fi
+    fi
+    if [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = softbank,air6-a775 ] || [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = fiberhome,lg6151m ]; then
+        logger -t usb.init "Factory serial unavailable; retry after factory initialization"
+        return 1
+    fi
+    if [ "$cfg_serialnumber" = "0123456789ABCDEF" ] && [ -r /proc/device-tree/chosen/serialno ]; then
+        serial="$(tr -d '\000' < /proc/device-tree/chosen/serialno)"
+        [ -z "$serial" ] || cfg_serialnumber="$serial"
+    fi
+}
+
+configure_board_rndis_mac() {
+    local side mac attribute
+    if [ -r /lib/functions/39wrt-fwa-deviceinfo.sh ]; then
+        . /lib/functions/39wrt-fwa-deviceinfo.sh
+        mac="$(fwa_deviceinfo_get MAC)" || mac=""
+        [ -z "$mac" ] || return 0
+    fi
+    [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = "tozed,zlt-x300-max" ] || return 0
+    for side in dev host; do
+        mac=""
+        if [ -r "/usr/share/39wrt/usb-${side}-mac" ]; then
+            IFS= read -r mac < "/usr/share/39wrt/usb-${side}-mac"
+        fi
+        [ -n "$mac" ] || continue
+        attribute="/config/usb_gadget/g1/functions/rndis.gs4/${side}_addr"
+        # A function already linked to a configuration rejects address writes.
+        # Skip identical values so restarting usb.init remains supported.
+        [ "$(cat "$attribute" 2>/dev/null)" = "$mac" ] && continue
+        if ! printf '%s\n' "$mac" > "$attribute"; then
+            logger -t usb.init "Failed to set RNDIS ${side} MAC before USB binding"
+            return 1
+        fi
+    done
+    return 0
+}
+
+start_service() {
+    local isForcedMode=true
+    if [ -r /lib/functions/usb-control.sh ]; then
+        . /lib/functions/usb-control.sh
+        if usb_control_air6; then
+            # Only the native Air6 connector can safely control external VBUS.
+            usb_control_normal_boot && usb_control_effective || return 1
+            usb_control_apply_role || return 1
+            isForcedMode=false
+            if [ "$usb_role" = rc ]; then
+                # No gadget/adbd may bind in host mode. Reconcile saved bridge
+                # members on boot as well as when the UI initiates the switch.
+                rm -f /var/run/usb-control.stopping
+                procd_open_instance binder
+                procd_set_param command /etc/restart_usb.sh
+                procd_set_param respawn 3600 2 0
+                procd_close_instance
+                return 0
+            fi
+        fi
+    fi
+    [ -e "/sys/devices/platform/11d42000.i2c/i2c-4/4-0047/typec_reg" ] && isForcedMode=false
+
+    if find /sys/class/power_supply/ -mindepth 1 -maxdepth 1 2>/dev/null | read; then
+        [ "$(cat /proc/device-tree/model)" == "MediaTek evb6990_mifi_mt6639_emmc" ] && \
+            isForcedMode=false
+    fi
+
+    if $isForcedMode; then
+        echo "Force on usb"
+        echo 3 > /sys/devices/platform/11201000.usb/mode
+    else
+        echo "Set usb by extcon-mtk-usb or other component."
+    fi
+
+    echo "Start USB" > /dev/ttyS0
+    config_load usb
+    config_foreach config_usb usb
+
+    configure_deviceinfo_usb_serial || return 1
+    echo "SERIAL: $cfg_serialnumber"
+
+    if [ ! -d "/config/usb_gadget/g1" ]
+    then
+        mkdir -p /config
+        mount -t configfs none /config
+        mkdir -p /dev/usb-ffs/
+        mkdir -p /dev/usb-ffs/adb
+
+        mkdir -p /config/usb_gadget/g1
+        echo $ql_vid > /config/usb_gadget/g1/idVendor
+        echo 0x0223 > /config/usb_gadget/g1/bcdDevice
+        echo 0x0200 > /config/usb_gadget/g1/bcdUSB
+
+        mkdir -p /config/usb_gadget/g1/strings/0x409
+        echo Quectel > /config/usb_gadget/g1/strings/0x409/manufacturer
+        echo ${PRODUCT} > /config/usb_gadget/g1/strings/0x409/product
+
+        mkdir -p /config/usb_gadget/g1/functions/ffs.adb
+        mkdir -p /config/usb_gadget/g1/functions/acm.gs0
+        mkdir -p /config/usb_gadget/g1/functions/acm.gs1
+        mkdir -p /config/usb_gadget/g1/functions/acm.gs2
+        mkdir -p /config/usb_gadget/g1/functions/rndis.gs4
+        mkdir -p /config/usb_gadget/g1/functions/ecm.gs8
+        mkdir -p /config/usb_gadget/g1/functions/ncm.gs8
+        mkdir -p /config/usb_gadget/g1/functions/mass_storage.usb0
+        mkdir -p /config/usb_gadget/g1/configs/b.1
+        mkdir -p /config/usb_gadget/g1/configs/b.1/strings/0x409
+
+        echo 0x1 > /config/usb_gadget/g1/os_desc/b_vendor_code
+        echo "MSFT100" > /config/usb_gadget/g1/os_desc/qw_sign
+        echo 500 > /config/usb_gadget/g1/configs/b.1/MaxPower
+        ln -sf /config/usb_gadget/g1/configs/b.1 /config/usb_gadget/g1/os_desc/b.1
+        mount -t functionfs adb /dev/usb-ffs/adb -o uid=2000,gid=2000
+    fi
+    # Recreate network functions removed on stop, before assigning ROM MACs.
+    if [ -r /lib/functions/usb-control.sh ]; then
+        . /lib/functions/usb-control.sh
+        if usb_control_supported; then
+            mkdir -p /config/usb_gadget/g1/functions/rndis.gs4 \
+                /config/usb_gadget/g1/functions/ecm.gs8 /config/usb_gadget/g1/functions/ncm.gs8
+        fi
+    fi
+    configure_board_rndis_mac || return 1
+    if [ -x /usr/libexec/39wrt-fwa-mac ]; then
+        if ! /usr/libexec/39wrt-fwa-mac usb; then
+            logger -t usb.init "USB MAC application failed"
+            case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in softbank,air6-a775|fiberhome,lg6151m) return 1;; esac
+        fi
+    fi
+    if [ -r /lib/functions/39wrt-fwa-deviceinfo.sh ]; then
+        . /lib/functions/39wrt-fwa-deviceinfo.sh
+        local manufacturer model
+        manufacturer="$(fwa_deviceinfo_get Manufacturer)" || manufacturer=""
+        model="$(fwa_deviceinfo_get Model)" || model=""
+        [ -z "$manufacturer" ] || printf '%s\n' "$manufacturer" > /config/usb_gadget/g1/strings/0x409/manufacturer
+        [ -z "$model" ] || printf '%s\n' "$model" > /config/usb_gadget/g1/strings/0x409/product
+    fi
+    if ! printf '%s\n' "$cfg_serialnumber" > /config/usb_gadget/g1/strings/0x409/serialnumber; then
+        logger -t usb.init "Failed to set USB serial before USB binding"
+        return 1
+    fi
+
+    usb_managed=0
+    if command -v usb_control_supported >/dev/null && usb_control_supported && usb_control_normal_boot; then
+        usb_managed=1
+        usb_control_configure || return 1
+    fi
+    if [ "$usb_managed" != 1 ] || [ "$usb_adb" = 1 ]; then
+        procd_open_instance adb
+        procd_set_param command /sbin/adbd_usb
+        [ "$usb_managed" != 1 ] || procd_set_param respawn 3600 2 0
+        procd_set_param stdout 1
+        procd_set_param stderr 1
+        procd_close_instance
+    fi
+
+    echo "Check BootMode"
+    boot_mode=`hexdump -v /proc/device-tree/chosen/atag,boot | awk '{print $6}'`
+
+    echo "BootMode: $boot_mode"
+    case $boot_mode in
+        0000)
+	    echo "MIPCBOOT: $cfg_mipcboot"
+            case $cfg_mipcboot in
+                0)
+                    echo $ql_pid > /config/usb_gadget/g1/idProduct
+                    if [ "$usb_managed" != 1 ]; then
+                        # Legacy CPE boards share the same RNDIS descriptor
+                        # correction without adopting managed board policy.
+                        if command -v usb_control_configure_descriptors >/dev/null; then
+                            usb_mode=rndis; usb_tethering=1; usb_adb=1
+                            usb_control_configure_descriptors || return 1
+                        fi
+                        echo "USB CONFIG: rndis_adb_dualacm"
+                        echo "rndis_adb_dualacm" > /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration
+                        ln -sf /config/usb_gadget/g1/functions/rndis.gs4 /config/usb_gadget/g1/configs/b.1/f1
+                        #ln -sf /config/usb_gadget/g1/functions/ecm.gs8 /config/usb_gadget/g1/configs/b.1/f1
+                        #ln -sf /config/usb_gadget/g1/functions/ncm.gs8 /config/usb_gadget/g1/configs/b.1/f1
+                        ln -sf /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f2
+                        ln -sf /config/usb_gadget/g1/functions/acm.gs0 /config/usb_gadget/g1/configs/b.1/f3
+                        ln -sf /config/usb_gadget/g1/functions/acm.gs1 /config/usb_gadget/g1/configs/b.1/f4
+                    fi
+                    ;;
+                1)
+                    echo "USB CONFIG: adb_3acm"
+                    echo "adb_3acm" > /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration
+                    echo 0x202F > /config/usb_gadget/g1/idProduct
+                    ln -sf /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
+                    ln -sf /config/usb_gadget/g1/functions/acm.gs0 /config/usb_gadget/g1/configs/b.1/f2
+                    ln -sf /config/usb_gadget/g1/functions/acm.gs1 /config/usb_gadget/g1/configs/b.1/f3
+                    ln -sf /config/usb_gadget/g1/functions/acm.gs2 /config/usb_gadget/g1/configs/b.1/f4
+                    ;;
+            esac
+            ;;
+        0001)
+            echo "dualacm" > /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration
+            echo ${ql_meta_pid} > /config/usb_gadget/g1/idProduct
+            ln -sf /config/usb_gadget/g1/functions/mass_storage.usb0 /config/usb_gadget/g1/configs/b.1/f1
+            ln -sf /config/usb_gadget/g1/functions/acm.gs0 /config/usb_gadget/g1/configs/b.1/f2
+            ln -sf /config/usb_gadget/g1/functions/acm.gs1 /config/usb_gadget/g1/configs/b.1/f3
+            ;;
+    esac
+
+    rm -f /var/run/usb-control.stopping
+    procd_open_instance binder
+    procd_set_param command /etc/restart_usb.sh
+    [ "$usb_managed" != 1 ] || procd_set_param respawn 3600 2 0
+    procd_close_instance
+    echo "usb.init start_service() done"  > /dev/ttyS0
+}
+
+stop_service() {
+    echo "Stop USB" > /dev/ttyS0
+    # rc.common calls stop_service before killing procd instances. On managed
+    # boards stop the binder and ADB respawn first so they cannot rebind the gadget
+    # while its network functions and descriptors are being removed.
+    case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+        softbank,air6-a775|tozed,zlt-x300-max|fiberhome,lg6151m)
+            : > /var/run/usb-control.stopping
+            procd_kill usb.init ;;
+    esac
+    [ ! -e /config/usb_gadget/g1/UDC ] || echo "" > /config/usb_gadget/g1/UDC
+    killall adbd_usb 2>/dev/null || :
+    if [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = softbank,air6-a775 ]; then
+        # Let the host observe disconnect before reusing the same USB identity
+        # for a different function. This is also required for quick restarts.
+        sleep 1
+    fi
+
+    [ -d /config/usb_gadget/g1 ] || return 0
+    echo 0 > /config/usb_gadget/g1/bDeviceClass
+    echo 0 > /config/usb_gadget/g1/bDeviceSubClass
+    echo 0 > /config/usb_gadget/g1/bDeviceProtocol
+    for fn in /config/usb_gadget/g1/configs/b.1/f*
+    do
+        [ -d $fn ] && rm $fn
+    done
+    # Unregister the previous USB netdev so a disabled/changed function cannot
+    # remain as a phantom port. Configfs attributes return on the next mkdir.
+    if [ -r /lib/functions/usb-control.sh ]; then
+        . /lib/functions/usb-control.sh
+        if usb_control_supported && usb_control_normal_boot; then
+            for fn in rndis.gs4 ecm.gs8 ncm.gs8; do
+                rmdir "/config/usb_gadget/g1/functions/$fn" 2>/dev/null
+            done
+        fi
+    fi
+
+}
+
+reload_service() {
+    echo "Restarting USB" > /dev/ttyS0
+    stop
+    start
+}

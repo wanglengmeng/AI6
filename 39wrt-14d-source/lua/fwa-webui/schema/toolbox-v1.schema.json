@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FWA Toolbox plugin manifest v1",
+  "description": "Validate JSON before packaging. Runtime also verifies UTF-8 byte limits, filename, root ownership, permissions and installed fixed paths.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "title", "icon", "order", "methods"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "id": {"type": "string", "minLength": 1, "maxLength": 48, "pattern": "^[a-z][a-z0-9-]*$", "not": {"enum": ["at", "ttyd", "speedtest", "plugins", "luci", "signaling"]}},
+    "title": {
+      "type": "object", "additionalProperties": false, "required": ["en"],
+      "properties": {"en": {"$ref": "#/$defs/label"}, "zh-CN": {"$ref": "#/$defs/label"}, "ja": {"$ref": "#/$defs/label"}}
+    },
+    "icon": {"enum": ["tools", "chart", "network", "terminal", "info", "settings", "speedometer", "shield", "layers", "wifi"]},
+    "order": {"type": "integer", "minimum": 0, "maximum": 10000},
+    "methods": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 48, "pattern": "^[a-z][a-z0-9_.-]*$"}}
+  },
+  "$defs": {"label": {"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[^\u0000-\u001f\u007f]+$"}}
+}

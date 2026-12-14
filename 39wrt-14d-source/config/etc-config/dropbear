@@ -1,0 +1,7 @@
+config dropbear
+	option PasswordAuth 'on'
+	option RootPasswordAuth 'on'
+	option Port         '22'
+#	option BannerFile   '/etc/banner'
+    option RootLogin    '1'
+    option MaxAuthTries '4'

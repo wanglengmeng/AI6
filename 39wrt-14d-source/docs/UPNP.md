@@ -1,0 +1,17 @@
+# UPnP integration
+
+The `/system/services` page and authenticated `/api/upnp` adapter are available on every board. There are no board-name checks or dependencies on optional 39Wrt device plugins. The package depends on the standard `miniupnpd` virtual package, following OpenWrt's variant selection. Existing `/etc/config/upnpd` and its enable state are preserved during installation.
+
+`upnp.get` reads the current UCI settings, ordered `perm_rule` sections, interface and firewall zone choices, a content revision, and live status. `upnp.status` refreshes only live state; the UI never replaces a dirty form during polling. `upnp.apply` validates a complete draft and its revision, stages changes using real UCI, preserves unknown options and unrelated sections, and verifies the procd process after applying. Failure restores the prior file and running state unless another writer has changed the file. Pending LuCI deltas, simultaneous writes, stale revisions, control characters, and invalid values are rejected.
+
+The settings include all fields exposed by this SDK's `luci-app-upnp`: enable, UPnP, NAT-PMP, secure mode, IGDv1, log output, reported rates, HTTP port, system uptime, UUID, serial/model, notification and idle rule cleanup intervals, presentation URL, lease file and STUN host/port. The advanced tab also exposes standard init-script options for external IPv4/IPv6 interfaces, external zone/address, internal interfaces and disabling IPv6. PCP and NAT-PMP share `enable_natpmp`; PCP support is checked using a non-mutating local ANNOUNCE request while the service is running. Unknown PCP responses are displayed as unconfirmed rather than success. An independent `config_file` remains read-only in this page.
+
+Activity comes from the actual nftables `inet fw4 upnp_prerouting` chain or iptables `MINIUPNPD` chain. Leases provide descriptions and expiry; DHCP leases/static host definitions provide host names. The rule identity includes protocol, external port, client address/port, firewall handle where available, and the exact lease record. Expired/replaced identities cannot delete another entry at a reused row index.
+
+`upnp.delete` requires the current config revision and mapping identity. Like the SDK's LuCI adapter it reloads miniupnpd, but first requires complete lease coverage, stops the writer, removes only the exact lease, restarts and checks the outcome. Other records are retained, including records appended immediately before stopping. Failed startup restores the lease snapshot and service. Deletion is disabled when leases are absent/incomplete; the page explains how to enable persistence. New lease paths must be under `/var/run` or `/tmp`, end in `.leases`, and have no traversal. Existing nonstandard paths are preserved, but cannot be managed by the deletion adapter. Client renewal can re-create a mapping; the API reports that explicitly.
+
+Validation:
+
+- `tests/upnp-backend.py SDK_ROOTFS /tmp/fwa-upnp-*`: disposable ARM64 root with real Lua/nixio/UCI/root authentication. Only procd and firewall commands are fixtures. Never run this test against a router root.
+- `tests/upnp.cjs`: built assets in Chromium and WebKit at 320, 390, 768 and 1440 pixels. Device RPCs are fixtures and the board is unmatched. Covers tabs, touch, keyboard, STUN, interfaces, ACL order/removal, apply conflict, draft retention and mapping deletion.
+- Live service/mapping and installed package checks are recorded separately; passing fixtures is not evidence of hardware or public Internet reachability.

@@ -1,0 +1,77 @@
+#!/bin/sh /etc/rc.common
+
+START=02
+
+NAME=mtk_pre_wifi
+TESTMODE_CHECK_RESULT="/tmp/check_testmode.txt"
+
+check_testmode() {
+	if [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = fiberhome,lg6151m ]; then
+		/usr/libexec/lg6151m-wifi-calibration || return 1
+		local value mode=0
+		value="$(mtk_factory_rw.sh -r 1 0x1af)" || return 1
+		case "$value" in [0-9a-fA-F][0-9a-fA-F]" ") ;; *) return 1;; esac
+		value="${value% }"
+		[ "$((0x$value & 1))" -eq 0 ] || mode=1
+		sed -i "s/^TestModeEn=.*/TestModeEn=$mode/" /etc/wireless/mediatek/mt7992.5040.1.dat
+		return $?
+	fi
+	if [ -f "$TESTMODE_CHECK_RESULT" ]; then
+		rm -f "$TESTMODE_CHECK_RESULT"
+	fi
+
+	# boot up to check 0x1af[0], for CPE, check bin mode only
+	Card0AccessMode=$(grep -r INDEX0_profile_path /etc/wireless/l1profile.dat | cut -d "=" -f 2 | xargs grep -r AccessMode | cut -d "=" -f 2)
+	if [ $((Card0AccessMode)) -eq 4 ]; then
+		Card0E2p1AF=$(mtk_factory_rw.sh -r 1 0x1af)
+		profile_path="$(grep -i INDEX0_profile_path /etc/wireless/l1profile.dat | awk -F'=' '{print $2}' | tr -d ' \n')"
+		if [ $((Card0E2p1AF & 1)) -eq 1 ]; then
+			echo "card0 e2p_1af: Test mode" >> "$TESTMODE_CHECK_RESULT"
+			sed -i 's/TestModeEn=0/TestModeEn=1/g' $profile_path
+		else
+			echo "card0 e2p_1af: Normal mode" >> "$TESTMODE_CHECK_RESULT"
+			sed -i 's/TestModeEn=1/TestModeEn=0/g' $profile_path
+		fi
+	fi
+
+	# Card1 has to add EEPROM Offset, for CPE, check bin mode only
+	Card1AccessMode=$(grep -r INDEX1_profile_path /etc/wireless/l1profile.dat | cut -d "=" -f 2 | xargs grep -r AccessMode | cut -d "=" -f 2)
+	if [ $((Card1AccessMode)) -eq 4 ]; then
+		Care1EepromOffset=$(grep -r INDEX1_EEPROM_offset /etc/wireless/l1profile.dat | cut -d "=" -f 2)
+		Care1RealE2p1AFOffset=$((Care1EepromOffset + 0x1af))
+		Card1E2p1AF=$(mtk_factory_rw.sh -r 1 $Care1RealE2p1AFOffset)
+		profile_path="$(grep -i INDEX1_profile_path /etc/wireless/l1profile.dat | awk -F'=' '{print $2}' | tr -d ' \n')"
+		if [ $((Card1E2p1AF & 1)) -eq 1 ]; then
+			echo "card1 e2p_1af: Test mode" >> "$TESTMODE_CHECK_RESULT"
+			sed -i 's/TestModeEn=0/TestModeEn=1/g' $profile_path
+		else
+			echo "card1 e2p_1af: Normal mode" >> "$TESTMODE_CHECK_RESULT"
+			sed -i 's/TestModeEn=1/TestModeEn=0/g' $profile_path
+		fi
+	fi
+
+	# Card2 has to add EEPROM Offset, for CPE, check bin mode only
+	Card2AccessMode=$(grep -r INDEX2_profile_path /etc/wireless/l1profile.dat | cut -d "=" -f 2 | xargs grep -r AccessMode | cut -d "=" -f 2)
+	if [ $((Card2AccessMode)) -eq 4 ]; then
+		Care2EepromOffset=$(grep -r INDEX2_EEPROM_offset /etc/wireless/l1profile.dat | cut -d "=" -f 2)
+		Care2RealE2p1AFOffset=$((Care2EepromOffset + 0x1af))
+		Card2E2p1AF=$(mtk_factory_rw.sh -r 1 $Care2RealE2p1AFOffset)
+		profile_path="$(grep -i INDEX1_profile_path /etc/wireless/l1profile.dat | awk -F'=' '{print $2}' | tr -d ' \n')"
+		if [ $((Card2E2p1AF & 1)) -eq 1 ]; then
+			echo "card2 e2p_1af: Test mode" >> "$TESTMODE_CHECK_RESULT"
+			sed -i 's/TestModeEn=0/TestModeEn=1/g' $profile_path
+		else
+			echo "card2 e2p_1af: Normal mode" >> "$TESTMODE_CHECK_RESULT"
+			sed -i 's/TestModeEn=1/TestModeEn=0/g' $profile_path
+		fi
+	fi
+}
+
+set_firmware_path() {
+	echo -n "/etc/wireless" > /sys/module/firmware_class/parameters/path
+}
+
+start() {
+	check_testmode
+	set_firmware_path
+}

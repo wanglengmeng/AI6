@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run after target defaults, without migrating an existing user network.
+[ -f /etc/.cellular-defaults.pending ] || exit 0
+. /lib/functions/cellular-defaults.sh
+cellular_defaults_apply || exit 1
+uci set 'system.@system[0].ql_wan_lan_auto_adapt=0' || exit 1
+uci commit network || exit 1
+uci commit system || exit 1
+rm -f /etc/.cellular-defaults.pending
+exit 0

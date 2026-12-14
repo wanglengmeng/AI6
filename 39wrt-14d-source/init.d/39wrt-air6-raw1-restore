@@ -1,0 +1,6 @@
+#!/bin/sh /etc/rc.common
+# Before factory identity/password initialization at S06.
+START=05
+start() {
+    /usr/bin/lua -e 'local m=dofile("/usr/share/39wrt-air6-raw1-restore/restore.lua");local a=dofile("/usr/share/39wrt-fwa-webui/auth.lua");local ok=pcall(m.finish,a);if not ok then require("nixio").syslog("err","Air6 raw1 recovery incomplete; upload the original backup again") end'
+}

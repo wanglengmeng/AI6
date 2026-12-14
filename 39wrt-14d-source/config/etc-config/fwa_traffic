@@ -1,0 +1,8 @@
+config quota 'main'
+	option enabled '0'
+	option plan_type 'monthly'
+	option limit_bytes '100000000000'
+	option warn_bytes '80000000000'
+	option alert_phone ''
+	option sms_lang 'zh-CN'
+	option revision '1'

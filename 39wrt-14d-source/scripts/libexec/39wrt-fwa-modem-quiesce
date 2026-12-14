@@ -1,0 +1,15 @@
+#!/bin/sh
+# Called by SDK stage2 after service stop/TERM/KILL, before pivot_root.
+set -eu
+[ "$1" = /tmp/39wrt-fwa-modem-upgrade/ramfs-handoff ]
+[ "$(cat /proc/1/comm)" = upgraded ]
+/usr/libexec/39wrt-fwa-modem-native handoff-check "$1" >/dev/null
+sync
+# Normal unmount flushes/replays the running filesystem before an offline copy.
+# Never freeze, clone a mounted filesystem, or use lazy unmount here.
+for target in /mnt/vendor/mdota /mnt/vendor/mdota2; do
+    if awk -v p="$target" '$2==p {found=1} END {exit !found}' /proc/mounts; then
+        umount "$target"
+    fi
+done
+sync

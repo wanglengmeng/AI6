@@ -1,0 +1,41 @@
+#!/bin/sh /etc/rc.common
+START=97
+STOP=10
+USE_PROCD=1
+
+# Prefix lifetimes and prefix lengths do not change listener addresses.
+lan_state() {
+ local dev cert key
+ dev="$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device')"
+ [ -n "$dev" ] || dev=br-lan
+ cert="$(uci -q get uhttpd.fwa.cert)"; key="$(uci -q get uhttpd.fwa.key)"
+ sha256sum "${cert:-/etc/uhttpd.crt}" "${key:-/etc/uhttpd.key}" 2>/dev/null
+ printf '%s\n' "$dev"
+ ip -o address show dev "$dev" scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' | LC_ALL=C sort -u
+}
+reload_service() {
+ local next
+ next="$(lan_state)"
+ [ "$next" = "$(cat /var/run/39wrt-speedtest.addrs 2>/dev/null)" ] && return 0
+ stop
+ start
+}
+start_service() {
+	local dev cert key
+	dev="$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device')"
+	[ -n "$dev" ] || dev=br-lan
+	cert="$(uci -q get uhttpd.fwa.cert)"
+	key="$(uci -q get uhttpd.fwa.key)"
+	procd_open_instance
+	procd_set_param command /usr/sbin/39wrt-speedtest --lan "$dev" --cert "${cert:-/etc/uhttpd.crt}" --key "${key:-/etc/uhttpd.key}"
+	procd_set_param respawn 3600 5 5
+	procd_set_param env GOMEMLIMIT=64MiB
+	procd_set_param stdout 0
+	procd_set_param stderr 1
+	procd_close_instance
+	lan_state > /var/run/39wrt-speedtest.addrs
+}
+
+service_triggers() {
+	procd_add_reload_trigger uhttpd network
+}

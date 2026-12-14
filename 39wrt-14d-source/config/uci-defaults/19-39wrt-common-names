@@ -1,0 +1,31 @@
+#!/bin/sh
+# Preserve saved preferences while moving historical keys to common names.
+. /lib/functions.sh
+changed=0
+failed=0
+
+move_option() {
+	local section="$1" old="$2" new="$3" kind="$4" value current
+	value="$(uci -q get "network.$section.$old")"
+	case "$kind:$value" in
+		ip:1|ip:2|ip:3|uplink:cellular|uplink:ethernet|uplink:relay) ;;
+		*) return 0 ;;
+	esac
+	current="$(uci -q get "network.$section.$new")"
+	if [ -z "$current" ]; then
+		uci set "network.$section.$new=$value" || { failed=1; return 1; }
+	fi
+	uci -q delete "network.$section.$old" || { failed=1; return 1; }
+	changed=1
+}
+
+move_interface() {
+	move_option "$1" x300max_iptype cellular_iptype ip
+	move_option "$1" x300max_uplink_mode cellular_uplink_mode uplink
+}
+
+config_load network || exit 0
+config_foreach move_interface interface
+[ "$failed" -eq 0 ] || exit 1
+[ "$changed" -eq 0 ] || uci commit network || exit 1
+exit 0

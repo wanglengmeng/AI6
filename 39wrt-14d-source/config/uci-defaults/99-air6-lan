@@ -1,0 +1,25 @@
+#!/bin/sh
+# Board metadata creates br-lan and switch0. Add the two named CPU VLANs.
+for n in 1 2; do
+	ports="$n 5t"
+	[ "$n" = 1 ] && ports="0 1 3 4 5t"
+	uci -q batch <<-EOF || exit 1
+	set network.lan${n}_device=device
+	set network.lan${n}_device.name=lan$n
+	set network.lan${n}_device.type=8021q
+	set network.lan${n}_device.ifname=eth0
+	set network.lan${n}_device.vid=$n
+	set network.lan${n}_vlan=switch_vlan
+	set network.lan${n}_vlan.device=switch0
+	set network.lan${n}_vlan.vlan=$n
+	set network.lan${n}_vlan.vid=$n
+	set network.lan${n}_vlan.ports='$ports'
+	EOF
+done
+# The SDK also registers the unpopulated MAC0. Match the factory LAN policy.
+uci -q batch <<'EOF' || exit 1
+set network.air6_unused_mac=device
+set network.air6_unused_mac.name=eth1
+set network.air6_unused_mac.enabled=0
+EOF
+uci commit network

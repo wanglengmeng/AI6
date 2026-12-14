@@ -1,0 +1,288 @@
+#!/bin/sh
+# MT6990 RPS and GIC IRQ affinity. XPS and driver threads are untouched.
+
+case "${1:---apply}" in
+    --apply) action=apply ;;
+    --show|dbg|dbg2) action=show ;;
+    *) echo "Usage: $0 [--apply|--show]" >&2; exit 2 ;;
+esac
+
+. /lib/functions/39wrt-network-policy.sh || exit 1
+profile="$(network_affinity_profile)" || {
+    [ "$action" != show ] || echo 'Unsupported board; skipped'
+    exit 0
+}
+
+report_error() {
+    echo "39wrt-network-affinity: $*" >&2
+    if [ "$action" = apply ]; then
+        logger -t 39wrt-network-affinity "$*" 2>/dev/null || :
+    fi
+}
+
+# Parse Linux cpulists without assuming that all four CPUs are online.
+# Ignore CPUs beyond this board's CPU0-3 and reject malformed/empty input.
+online="$(cat /sys/devices/system/cpu/online 2>/dev/null)"
+online_mask="$(printf '%s\n' "$online" | awk '
+    NR != 1 { bad=1 }
+    NR == 1 {
+        n=split($0, spans, ",")
+        for (i=1; i<=n; i++) {
+            if (spans[i] !~ /^[0-9]+(-[0-9]+)?$/) { bad=1; continue }
+            count=split(spans[i], ends, "-")
+            lo=ends[1]+0; hi=(count==2 ? ends[2]+0 : lo)
+            if (hi<lo) { bad=1; continue }
+            for (cpu=0; cpu<4; cpu++) if (cpu>=lo && cpu<=hi) seen[cpu]=1
+        }
+    }
+    END {
+        for (cpu=0; cpu<4; cpu++) if (seen[cpu]) mask+=2^cpu
+        if (bad || !mask) exit 1
+        printf "%d\n", mask
+    }')" || {
+    report_error "Invalid/unavailable online CPU list; RPS and IRQ affinity left unchanged"
+    exit 1
+}
+
+normalize_mask() {
+    printf '%s' "$1" | tr -d ',' | tr 'A-F' 'a-f' | sed 's/^0*//; s/^$/0/'
+}
+
+if [ "$action" = show ]; then
+    printf 'Platform policy: %s\n' "$profile"
+    printf 'Online CPUs: %s; XPS is not changed\n' "$online"
+    printf '%-12s %-8s %-12s %-10s %s\n' INTERFACE QUEUE CURRENT TARGET STATUS
+fi
+
+result=0
+for netpath in /sys/class/net/*; do
+    [ -d "$netpath" ] || continue
+    iface="${netpath##*/}"
+    case "$iface" in
+        ccmni*)
+            index="${iface#ccmni}"
+            case "$index" in ''|*[!0-9]*) continue ;; esac
+            requested=6 ;;
+        ecm0|ncm0)
+            requested=6
+            # Air6 USB completions run on CPU3; distribute Ethernet protocol
+            # work across the other three online cores. Other boards keep
+            # their existing policy, including the vendor RNDIS datapath.
+            [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" != softbank,air6-a775 ] || requested=7 ;;
+        rndis0) requested=6 ;;
+        eth0|eth1) requested=12 ;;
+        ra*|apcli*)
+            # MTK MLO groups existing AP/STA netdevs; there is no extra mlo0.
+            # Match the longest interface prefixes first, including extra
+            # BSSIDs, then require a numeric index to reject unrelated names.
+            case "$iface" in
+                apclix*) index="${iface#apclix}"; band=3 ;;
+                apclii*) index="${iface#apclii}"; band=2 ;;
+                apcli*) index="${iface#apcli}"; band=1 ;;
+                rax*) index="${iface#rax}"; band=3 ;;
+                rai*) index="${iface#rai}"; band=2 ;;
+                ra*) index="${iface#ra}"; band=1 ;;
+            esac
+            case "$index" in ''|*[!0-9]*) continue ;; esac
+            requested=15 ;;
+        *) continue ;;
+    esac
+    effective=$((requested & online_mask))
+    fallback=''
+    # If none of the preferred CPUs are online, retain steering to the
+    # available board CPUs rather than attempting an empty/offline mask.
+    if [ "$effective" -eq 0 ]; then
+        effective=$online_mask
+        fallback=' (online fallback)'
+    fi
+    target="$(printf '%x' "$effective")"
+    for queue in "$netpath"/queues/rx-*/rps_cpus; do
+        [ -f "$queue" ] || continue
+        current="$(cat "$queue" 2>/dev/null)" || {
+            [ -e "$queue" ] || continue
+            report_error "Cannot read $queue"; result=1; continue
+        }
+        normalized="$(normalize_mask "$current")"
+        if [ "$normalized" = "$target" ]; then status=ok; else status=change; fi
+        if [ "$action" = show ]; then
+            qname="${queue%/rps_cpus}"; qname="${qname##*/}"
+            printf '%-12s %-8s %-12s %-10s %s%s\n' "$iface" "$qname" "$current" "$target" "$status" "$fallback"
+            continue
+        fi
+        [ "$status" != ok ] || continue
+        if ! { printf '%s\n' "$target" > "$queue"; } 2>/dev/null; then
+            [ -e "$queue" ] || continue
+            report_error "Cannot set $queue to $target"; result=1; continue
+        fi
+        actual="$(cat "$queue" 2>/dev/null)" || {
+            [ -e "$queue" ] || continue
+            report_error "Cannot verify $queue"; result=1; continue
+        }
+        if [ "$(normalize_mask "$actual")" != "$target" ]; then
+            report_error "$queue: requested $target, got $actual (CPU state or kernel restrictions may have changed)"
+            result=1
+        fi
+    done
+done
+
+# DT interrupt cells are big-endian. BusyBox hexdump is enabled in this SDK;
+# od, dtc and Python are not runtime dependencies. Reject truncated cells.
+dt_cells() {
+    [ -r "$1" ] || return 1
+    hexdump -v -e '1/1 "%u "' "$1" 2>/dev/null | awk '
+        { for (i=1; i<=NF; i++) {
+            value=value*256+$i; bytes++
+            if (bytes%4==0) { printf "%.0f ", value; value=0 }
+        } }
+        END { if (!bytes || bytes%4) exit 1; print "" }'
+}
+
+dt=/sys/firmware/devicetree/base
+gic="$dt/interrupt-controller"
+gic_handle="$(dt_cells "$gic/phandle")"
+gic_handle="${gic_handle% }"
+# Accept only the board's known GIC controller with three-cell specifiers.
+gic_valid=0
+if [ "$(dt_cells "$gic/#interrupt-cells")" = '3 ' ] &&
+    tr '\000' '\n' < "$gic/compatible" 2>/dev/null | grep -qx 'arm,gic-v3'; then
+    case "$gic_handle" in ''|0|*[!0-9]*) ;; *) gic_valid=1 ;; esac
+fi
+
+# Resolve a selected DT interrupt into the GIC hardware IRQ (SPI + 32).
+# interrupts-extended carries its own parent. Plain interrupts inherits it.
+dt_hwirq() {
+    [ "$gic_valid" = 1 ] || return 1
+    node="$dt$1"; property="$2"; entry="$3"
+    [ -d "$node" ] || return 1
+    if [ "$property" = interrupts ]; then
+        parent="$node"
+        while [ ! -f "$parent/interrupt-parent" ]; do
+            [ "$parent" != "$dt" ] || return 1
+            parent="${parent%/*}"
+        done
+        [ "$(dt_cells "$parent/interrupt-parent")" = "$gic_handle " ] || return 1
+        width=3
+    else
+        width=4
+    fi
+    cells="$(dt_cells "$node/$property")" || return 1
+    printf '%s\n' "$cells" | awk -v width="$width" -v entry="$entry" -v gic="$gic_handle" '
+        {
+            if (NF<(entry+1)*width) exit 1
+            if (width==3 && NF%width) exit 1
+            # Ethernet appends GPIO interrupts with a different cell width.
+            # Only walk the known GIC prefix through our selected entry; later
+            # parents cannot change its offset. An unknown parent before or at
+            # that entry is rejected rather than guessed as another GIC tuple.
+            if (width==4) for (i=1; i<=(entry*width+1); i+=4) if ($i!=gic) exit 1
+            pos=entry*width+1
+            if (width==4) pos++
+            if ($pos!=0 || $(pos+1)>987) exit 1
+            printf "%.0f\n", $(pos+1)+32
+        }'
+}
+
+# Never assume that a Linux IRQ number is stable across boots. Ignore MSI or
+# GPIO domain IDs that happen to equal a GIC hardware ID; reject ambiguity.
+linux_irq() {
+    awk -v hw="$1" '
+        $1 ~ /^[0-9]+:$/ {
+            for (i=2; i<NF; i++) if ($i ~ /^GIC(v[0-9]+)?$/ && $(i+1)==hw) {
+                irq=$1; sub(/:$/, "", irq); count++; break
+            }
+        }
+        END { if (count==1) print irq; else exit 1 }' /proc/interrupts 2>/dev/null
+}
+
+if [ "$action" = show ]; then
+    printf '\n%-18s %-6s %-6s %-12s %-10s %-12s %s\n' DEVICE GIC IRQ CURRENT TARGET EFFECTIVE STATUS
+fi
+# One CPU per hardware IRQ; if offline, choose the lowest online board CPU.
+first_online=1
+while [ $((first_online & online_mask)) -eq 0 ]; do
+    first_online=$((first_online << 1))
+done
+while read -r label cpu node property entry; do
+    [ -n "$label" ] || continue
+    # Keep Air6 ECM/NCM completion handling away from the cellular IRQ on CPU0.
+    # Only the device IRQ moves; host mode, RNDIS and other boards retain policy.
+    if [ "$label" = USB_DEVICE ] &&
+       [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = softbank,air6-a775 ] &&
+       [ "$(cat /sys/class/usb_role/air6-usb-role-switch/role 2>/dev/null)" = device ] &&
+       { [ -d /sys/class/net/ecm0 ] || [ -d /sys/class/net/ncm0 ]; }; then
+        cpu=3
+    fi
+    bit=$((1 << cpu)); fallback=''
+    if [ $((bit & online_mask)) -eq 0 ]; then
+        bit=$first_online; fallback=' (online fallback)'
+    fi
+    target="$(printf '%x' "$bit")"
+    hwirq="$(dt_hwirq "$node" "$property" "$entry")" || {
+        [ "$action" != show ] || printf '%-18s %-6s %-6s %-12s %-10s %-12s %s\n' "$label" - - - "$target" - 'DT unavailable/unsupported; skipped'
+        continue
+    }
+    irq="$(linux_irq "$hwirq")" || {
+        [ "$action" != show ] || printf '%-18s %-6s %-6s %-12s %-10s %-12s %s\n' "$label" "$hwirq" - - "$target" - 'IRQ absent/ambiguous; skipped'
+        continue
+    }
+    affinity="/proc/irq/$irq/smp_affinity"
+    current="$(cat "$affinity" 2>/dev/null)" || {
+        [ -d "/proc/irq/$irq" ] || continue
+        report_error "Cannot read $affinity ($label)"; result=1; continue
+    }
+    if [ "$(normalize_mask "$current")" = "$target" ]; then status=ok; else status=change; fi
+    if [ "$action" = show ]; then
+        routed="$(cat "/proc/irq/$irq/effective_affinity" 2>/dev/null)" || routed='unavailable'
+        # Kernel routing may only update once the next interrupt is delivered.
+        if [ "$status" = ok ] && [ "$routed" != unavailable ] &&
+            [ "$(normalize_mask "$routed")" != "$target" ]; then
+            status='effective differs (pending/restricted)'
+        fi
+        printf '%-18s %-6s %-6s %-12s %-10s %-12s %s%s\n' "$label" "$hwirq" "$irq" "$current" "$target" "$routed" "$status" "$fallback"
+        continue
+    fi
+    [ "$status" != ok ] || continue
+    if ! { printf '%s\n' "$target" > "$affinity"; } 2>/dev/null; then
+        [ -d "/proc/irq/$irq" ] || continue
+        report_error "Cannot set $affinity ($label) to $target"; result=1; continue
+    fi
+    actual="$(cat "$affinity" 2>/dev/null)" || {
+        [ -d "/proc/irq/$irq" ] || continue
+        report_error "Cannot verify $affinity ($label)"; result=1; continue
+    }
+    if [ "$(normalize_mask "$actual")" != "$target" ]; then
+        report_error "$affinity ($label): requested $target, got $actual"
+        result=1
+    fi
+done <<'IRQ_POLICY'
+DPMAIF_AP 0 /dpmaif@0x10011000 interrupts 0
+MED_RX 3 /dpmaif@0x10011000 interrupts 1
+USB_DEVICE 0 /usb@11201000 interrupts 0
+USB_HOST 0 /usb@11201000/xhci0@11200000 interrupts 0
+MMC0 0 /mmc@11230000 interrupts 0
+MMC1 0 /mmc@11240000 interrupts 0
+CCIF_DATA 3 /ccifdriver@10209000 interrupts 0
+CCIF_EXCEPTION 3 /ccifdriver@10209000 interrupts 1
+ETH_MISC 3 /netsys@15100000/ethernet@15100000 interrupts-extended 0
+ETH_TX 3 /netsys@15100000/ethernet@15100000 interrupts-extended 1
+ETH_RX0 1 /netsys@15100000/ethernet@15100000 interrupts-extended 2
+ETH_RX1 1 /netsys@15100000/ethernet@15100000 interrupts-extended 3
+ETH_RX2 2 /netsys@15100000/ethernet@15100000 interrupts-extended 4
+ETH_RX3 2 /netsys@15100000/ethernet@15100000 interrupts-extended 5
+EDMA0_RX0 1 /netsys@15100000 interrupts-extended 0
+EDMA1_RX0 1 /netsys@15100000 interrupts-extended 1
+EDMA2_RX0 1 /netsys@15100000 interrupts-extended 2
+EDMA0_TX 3 /netsys@15100000 interrupts-extended 3
+EDMA1_TX 3 /netsys@15100000 interrupts-extended 4
+EDMA2_TX 3 /netsys@15100000 interrupts-extended 5
+EDMA0_RX1 2 /netsys@15100000 interrupts-extended 6
+EDMA1_RX1 2 /netsys@15100000 interrupts-extended 7
+EDMA2_RX1 2 /netsys@15100000 interrupts-extended 8
+WED0 1 /wed@15010000 interrupts 0
+WED1 2 /wed@15010000 interrupts 1
+WED2 1 /wed@15010000 interrupts 2
+WO_MBOX0 3 /ap2woccif@151A5000 interrupts 0
+WO_MBOX1 3 /ap2woccif@151A5000 interrupts 1
+WO_MBOX2 3 /ap2woccif@151A5000 interrupts 2
+IRQ_POLICY
+exit "$result"

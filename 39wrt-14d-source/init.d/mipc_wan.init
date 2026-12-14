@@ -1,0 +1,6 @@
+#!/bin/sh /etc/rc.common
+# Native netifd setup and the package-owned SIM watcher handle insertion,
+# readiness and APN provisioning on every board. Do not force radio-on, create
+# guessed WAN/SIM interfaces or replace the user's uplink during boot.
+START=99
+boot() { return 0; }
